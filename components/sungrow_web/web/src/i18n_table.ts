@@ -729,7 +729,12 @@ The stick restarts into: {}|Der Stick startet dann mit: {}
 With the Sungrow original this page, MQTT and Modbus settings disappear. The Sungrow page then answers under https. Coming back requires a new update.|Mit dem Original von Sungrow verschwinden diese Seite, MQTT und die Modbus-Einstellungen. Die Sungrow-Seite ist dann unter https erreichbar. Zurück geht es nur mit einem neuen Update.
 Switch|Wechseln
 The other version is starting|Die andere Fassung startet
-If this page does not come back, open the address of the stick with https.|Wenn diese Seite nicht zurückkommt, öffne die Adresse des Sticks mit https.
+The browser may warn about the certificate of the Sungrow page. That is normal for this stick.|Der Browser warnt eventuell vor dem Zertifikat der Sungrow-Seite. Das ist bei diesem Stick normal.
+The Sungrow page then opens by itself.|Die Sungrow-Seite öffnet sich dann von selbst.
+The Sungrow original is starting. Its page opens in {} seconds.|Das Sungrow-Original startet. Die Seite öffnet sich in {} Sekunden.
+Open now|Jetzt öffnen
+The Sungrow original did not start in time. The stick tries again by itself ({} attempts left).|Das Sungrow-Original ist nicht rechtzeitig gestartet. Der Stick versucht es von selbst noch einmal (noch {} Versuche).
+The Sungrow original did not start this time. Nothing has changed, please try again.|Das Sungrow-Original ist diesmal nicht gestartet. Es hat sich nichts geändert, bitte noch einmal versuchen.
 This flash layout has no other OTA slot.|Es gibt keinen zweiten Speicherplatz.
 The other slot holds no bootable image.|Dort liegt keine startbare Software.
 The other slot holds the stock Sungrow app: booting it is the way back to stock.|Das ist der Rückweg zur Original-Software.

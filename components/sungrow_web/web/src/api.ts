@@ -385,6 +385,7 @@ export interface BootSlotInfo {
   other: SlotJson | null; // null: no other OTA slot
   armed: boolean; // the "Allow boot switch" switch is on
   can_switch: boolean; // the other slot holds a valid image
+  retries?: number; // automatic retries of a switch to the original still to come
   fallback?: string; // network fallback state (Ethernet images with common/ethernet_fallback.yaml)
 }
 
