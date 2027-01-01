@@ -24,6 +24,7 @@ import {
 import { Stick, type Entity } from "../stick.js";
 import { request as registerRequest, validate as validateRegisters, type Snapshot as RegisterState } from "./registers.js";
 import type { View } from "./types.js";
+import { originalUrl } from "../open_after.js";
 import { card, confirmDialog, line, restartOverlay, saveFile } from "./ui.js";
 
 // The stick's own settings, on three pages:
@@ -400,7 +401,7 @@ class SettingsView implements View {
         const r = await api.bootOtherSlot(token);
         SettingsView.showResult(result, r.ok ? "Command accepted…" : verdictText(r), r.ok);
         boot.disabled = r.ok;
-        if (r.ok) await restartOverlay("The other version is starting", stock ? "If this page does not come back, open the address of the stick with https." : "", info.running?.label);
+        if (r.ok) await restartOverlay("The other version is starting", stock ? "The browser may warn about the certificate of the Sungrow page. That is normal for this stick." : "", info.running?.label, undefined, stock ? originalUrl(location.hostname) : "");
       } catch (err) {
         SettingsView.showResult(result, (err as Error).message, false);
         boot.disabled = false;

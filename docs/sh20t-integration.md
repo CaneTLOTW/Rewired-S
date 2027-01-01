@@ -1,5 +1,7 @@
 # SH20T integration preview
 
+**Returning to stock.** A first attempt may roll back to Rewired-S. Keep the dongle powered and wait for the pending retries to finish. If Rewired-S is still running after two minutes, check the active slot and the remaining attempts before trying again. A browser certificate prompt can appear when opening the Sungrow HTTPS page.
+
 This branch collects the portable changes from a WiNet-S2 installation with a protocol-3 SH20T and an SBH battery. The existing WiNet-S2 package remains the starting point. The bilingual UI groups measurements by device, separates the meter from the inverter, and shows control, bus activity and register profiles on dedicated pages. A meter shown through the inverter does not imply a separately addressable RS485 device.
 
 ## Configuration

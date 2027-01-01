@@ -5,6 +5,8 @@ All notable changes to Rewired-S are recorded here. The format follows
 
 ## [Unreleased]
 
+- Retry a manual switch to the stock app up to four times after a bootloader rollback.
+
 - Preview the bilingual device UI, editable register profiles, bus diagnostics, SH20T energy counters, opt-in control and SBH telemetry, and asynchronous cloud publishing. See [integration notes](docs/sh20t-integration.md).
 
 ## [0.9.2] - 2026-11-16

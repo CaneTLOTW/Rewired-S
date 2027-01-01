@@ -1,4 +1,5 @@
 // Building blocks shared by the pages: cards, rows, dialogs, the restart overlay.
+import { OPEN_AFTER_S, secondsLeft } from "../open_after.js";
 import { api } from "../api.js";
 import { el, setText } from "../dom.js";
 
@@ -110,36 +111,46 @@ export function saveFile(name: string, text: string): void {
 const DOWN_WAIT_S = 25; // no restart seen after this long: say so
 const GIVE_UP_S = 90;
 
-/** Covers the page while the stick restarts and tells truthfully what happened. */
-export async function restartOverlay(title: string, note = "", from?: string, start = Date.now()): Promise<void> {
+/** Covers the page while the stick restarts and tells truthfully what happened. With `openUrl` the
+ *  Sungrow original comes up instead of this page, and the browser moves there by itself. */
+export async function restartOverlay(title: string, note = "", from?: string, start = Date.now(), openUrl = ""): Promise<void> {
   const step = el("p", { role: "status" }, ["Command accepted…"]);
   const bar = el("progress", { max: "20" }) as HTMLProgressElement;
   bar.value = 0;
   const head = el("h2", {}, [title]);
-  const hint = el("p", { class: "muted" }, ["This page reconnects by itself."]);
+  const hint = el("p", { class: "muted" }, [openUrl ? "The Sungrow page then opens by itself." : "This page reconnects by itself."]);
   const extra = el("p", { class: "muted" }, [note]);
   const actions = el("div", { class: "dialog-actions", hidden: true }, [
     el("button", { class: "btn primary", type: "button", onClick: () => location.reload() }, ["OK"]),
   ]);
-  const dlg = el("dialog", { class: "confirm-dialog" }, [head, step, bar, hint, extra, actions]) as HTMLDialogElement;
+  const open = el("div", { class: "dialog-actions", hidden: true }, [
+    el("button", { class: "btn", type: "button", onClick: () => location.assign(openUrl) }, ["Open now"]),
+  ]);
+  if (openUrl) bar.max = OPEN_AFTER_S;
+  const dlg = el("dialog", { class: "confirm-dialog" }, [head, step, bar, hint, extra, open, actions]) as HTMLDialogElement;
   dlg.addEventListener("cancel", (e) => e.preventDefault());
   document.body.append(dlg);
   dlg.showModal();
 
   let down = false;
+  let seen = 0;
   const finish = (h: string, s: string): void => {
     setText(head, h);
     setText(step, s);
-    bar.hidden = hint.hidden = true;
+    bar.hidden = hint.hidden = open.hidden = true;
     actions.hidden = false;
   };
   for (;;) {
     await new Promise((r) => window.setTimeout(r, 1000));
     const secs = Math.round((Date.now() - start) / 1000);
-    bar.value = Math.min(19, secs);
+    bar.value = Math.min(bar.max - 1, secs);
     let uptime: number | null = null; // ms since boot; null = no answer
     const ctrl = new AbortController();
     const limit = window.setTimeout(() => ctrl.abort(), 2500);
+    // Both questions at once: our own version is back for a few seconds only between two attempts.
+    const https = openUrl
+      ? fetch(openUrl, { mode: "no-cors", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(2500) }).then(() => true, () => false)
+      : Promise.resolve(false);
     try {
       uptime = (await api.signals(0, { keys: ["0x0002"] }, ctrl.signal)).now_ms;
     } catch {
@@ -149,13 +160,34 @@ export async function restartOverlay(title: string, note = "", from?: string, st
     if (uptime !== null && uptime < Date.now() - start) {
       // After a switch: `from` is the slot that ran before. The same one again means it fell back.
       if (from) {
-        const now = await api.bootSlot(AbortSignal.timeout(2500)).then((b) => b.running?.label, () => undefined);
+        const slots = await api.bootSlot(AbortSignal.timeout(2500)).catch(() => null);
+        const now = slots?.running?.label;
+        if (now === from && slots?.retries) {
+          // The stick switches again by itself in a few seconds: count from here.
+          setText(step, `The Sungrow original did not start in time. The stick tries again by itself (${slots.retries} attempts left).`);
+          open.hidden = true;
+          start = Date.now();
+          down = false;
+          seen = 0;
+          continue;
+        }
         if (now === undefined && secs < GIVE_UP_S) continue;
-        if (now === from) return finish("The previous version is running again", "The new version did not start. Nothing else has changed.");
+        if (now === from)
+          return finish("The previous version is running again", openUrl
+            ? "The Sungrow original did not start this time. Nothing has changed, please try again."
+            : "The new version did not start. Nothing else has changed.");
       }
       return finish("Back online", `The stick answers again after ${secs} seconds.`);
     }
     if (uptime !== null) down = false;
+    if (down && openUrl) {
+      open.hidden = false;
+      seen = (await https) ? seen + 1 : 0;
+      const left = secondsLeft(Math.round((Date.now() - start) / 1000), seen);
+      setText(step, `The Sungrow original is starting. Its page opens in ${left} seconds.`);
+      if (left === 0) return location.assign(openUrl);
+      continue;
+    }
     if (down) setText(step, "The stick is booting…");
     else if (secs > DOWN_WAIT_S) return finish("No restart noticed", "The stick answered all the time. Please try again.");
     if (secs > GIVE_UP_S)

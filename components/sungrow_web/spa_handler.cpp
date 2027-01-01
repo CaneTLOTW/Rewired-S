@@ -1623,7 +1623,7 @@ void SpaHandler::handle_boot_slot_get_(AsyncWebServerRequest *request) {
     const std::string fallback = b->network_fallback_status();
     std::string j = sungrow_board::boot_slots_json(sungrow_board::read_running_slot(),
                                                    sungrow_board::read_other_slot(), b->boot_switch_armed(),
-                                                   fallback.c_str());
+                                                   fallback.c_str(), b->boot_retries());
 #ifdef ESPHOME_PROJECT_VERSION
     // The slot descriptor only names the ESPHome release.
     if (!j.empty() && j[0] == '{')
