@@ -27,6 +27,7 @@
 
 #include "login_prefs.h"
 
+#include "read_access.h"
 #include "../sungrow_datamodel/sungrow_datamodel.h"
 #include "../sungrow_modbus/sungrow_modbus.h"
 #ifdef SUNGROW_WEB_BIND_CONTROL

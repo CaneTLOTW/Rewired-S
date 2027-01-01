@@ -1,4 +1,5 @@
 #include "sungrow_modbus.h"
+#include "profiles.h"
 
 #include <cinttypes>
 #include <cmath>
@@ -92,6 +93,35 @@ void SungrowModbus::loop() {
   else
     this->fast_loop_.stop();
   uint32_t now = millis();
+  // Check at most five times/sec even when the UART requests a high-frequency loop.
+  // Leave an additional gap after completion so slow or silent slaves cannot monopolize RTU.
+  if (!this->profile_pending_ && now - this->last_profile_check_ >= 200u &&
+      !this->master_.exclusive() && this->master_.adhoc_pending() == 0) {
+    this->last_profile_check_ = now;
+    ::p997::Request req{};
+    if (::p997::next(req)) {
+      this->profile_pending_ = this->master_.read_profile(
+          req.unit, req.fc, req.address, req.count,
+          [this, token = req.token, expected = req.count](bool ok, const uint8_t *data, uint16_t count) {
+            this->profile_pending_ = false;
+            this->last_profile_check_ = millis();
+            if (!ok || data == nullptr || count != expected || count > MAX_READ_REGS) {
+              ::p997::finish(token, nullptr, 0);
+              return;
+            }
+            uint16_t words[MAX_READ_REGS];
+            for (uint16_t i = 0; i < count; ++i)
+              words[i] = uint16_t(data[2 * i] << 8) | data[2 * i + 1];
+            ::p997::finish(token, words, count);
+          });
+      if (!this->profile_pending_)
+        ::p997::finish(req.token, nullptr, 0);
+    }
+  }
+  if (bus_trace.active() && bus_trace.idle(now))
+    bus_trace.stop();
+  if (BusTrace::Record *ring = bus_trace.release())
+    RAMAllocator<BusTrace::Record>(RAMAllocator<BusTrace::Record>::ALLOC_EXTERNAL).deallocate(ring, BusTrace::RECORDS);
   if (now - this->last_stats_ >= this->stats_interval_ms_) {
     this->last_stats_ = now;
     this->publish_stats_();
@@ -100,6 +130,7 @@ void SungrowModbus::loop() {
 
 // ---- Transport -------------------------------------------------------------------------------
 void SungrowModbus::send_frame(const uint8_t *data, size_t len) {
+  bus_trace.add(BusTrace::SENT, data, len, millis());
   if (this->de_pin_ != nullptr) {
     // Software DE: blocks for the frame time (8 B @ 9600 = 8.3 ms).
     this->de_pin_->digital_write(true);
@@ -121,17 +152,22 @@ size_t SungrowModbus::receive(uint8_t *buf, size_t cap) {
     return 0;
   if (n > cap)
     n = cap;
-  return this->read_array(buf, n) ? n : 0;
+  if (!this->read_array(buf, n))
+    return 0;
+  bus_trace.add(this->discarding_ ? BusTrace::UNASKED : BusTrace::RECEIVED, buf, n, millis());
+  return n;
 }
 
 void SungrowModbus::discard_input() {
   uint8_t tmp[64];
+  this->discarding_ = true;
   for (int i = 0; i < 16; i++) {
     size_t n = this->receive(tmp, sizeof(tmp));
     if (n == 0)
       break;
     ESP_LOGV(TAG, "Discarded %u stale RX bytes", (unsigned) n);
   }
+  this->discarding_ = false;
 }
 
 // ---- entities --------------------------------------------------------------------------------

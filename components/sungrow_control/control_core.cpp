@@ -1,4 +1,7 @@
 #include "control_core.h"
+#if __has_include("esphome/core/defines.h")
+#include "esphome/core/defines.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +24,53 @@ static constexpr uint8_t EX_GATEWAY_TARGET = 0x0B;
 /// A read-back right after a write waits this long (on top of the master's settle gap).
 static constexpr uint32_t REFRESH_DELAY_MS = 0;
 
+// Commands of the Home Assistant package, for the hybrids of protocol type 3 (SH-T) only: fixed
+// values, no entity and no read-back. Any other protocol type keeps refusing them.
+static const char *const HA_KEY = "ha_";
+static bool is_ha_command(const Rule &r) { return std::strncmp(r.key, HA_KEY, std::strlen(HA_KEY)) == 0; }
+
+// The rules that the web interface and the setup may use. The Home Assistant commands are for
+// Modbus TCP only, behind the write switch and the list of clients.
+static std::vector<Rule> web_rules(const std::vector<Rule> &rules) {
+  std::vector<Rule> out;
+  for (const Rule &r : rules)
+    if (!is_ha_command(r))
+      out.push_back(r);
+  return out;
+}
+
+static void ha_commands(std::vector<Rule> &rules, uint8_t protocol) {
+  rules.erase(std::remove_if(rules.begin(), rules.end(), is_ha_command), rules.end());
+#ifndef USE_SUNGROW_HA_COMMANDS
+  (void) protocol;
+#else
+  if (protocol != 3)
+    return;
+  struct Command {
+    uint16_t address;
+    const char *key;
+    std::vector<uint16_t> values;
+  };
+  const Command commands[] = {
+      {13000, "ha_start_stop", {0xCE, 0xCF}},   // wire 12999: stop, start
+      {13002, "ha_load_mode", {0, 1, 2, 3}},    // wire 13001: timing, on/off, optimised, disabled
+      {13011, "ha_load_switch", {0x55, 0xAA}},  // wire 13010: off, on
+      {30230, "ha_mpp_scan", {0x55, 0xAA}},     // wire 30229: off, on
+  };
+  for (const Command &c : commands) {
+    Rule r;
+    r.address = c.address;
+    r.count = 1;
+    r.type = sungrow_datamodel::TYPE_U16;
+    r.min = c.values.front();
+    r.max = c.values.back();
+    r.values = c.values;
+    r.key = c.key;
+    rules.push_back(std::move(r));
+  }
+#endif
+}
+
 std::vector<Rule> profile_rules(const ProfileDef &p, uint8_t protocol) {
   std::vector<Rule> out;
   for (uint8_t i = 0; i < p.nrules; i++) {
@@ -35,6 +85,20 @@ std::vector<Rule> profile_rules(const ProfileDef &p, uint8_t protocol) {
     r.values.assign(d.values, d.values + d.nvalues);
     r.key = d.key;
     out.push_back(std::move(r));
+  }
+  if (p.profile == Profile::HYBRID) {
+#ifdef USE_SUNGROW_EMS_HEARTBEAT
+    // External EMS heartbeat (wire 13079). Only EVCC's 20 s lease, no entity and no read-back.
+    // sigid 0 keeps the address fixed in bind_protocol().
+    Rule r;
+    r.address = 13080;
+    r.count = 1;
+    r.type = sungrow_datamodel::TYPE_U16;
+    r.min = r.max = 20;
+    r.key = "ems_heartbeat";
+    out.push_back(std::move(r));
+#endif
+    ha_commands(out, protocol);
   }
   return out;
 }
@@ -301,6 +365,8 @@ void ControlCore::bind_protocol(uint8_t index, uint8_t protocol) {
       if (p.rules[i].sigid == r.sigid)
         r.address = rule_address(p.rules[i], protocol);
   }
+  if (p.profile == Profile::HYBRID)
+    ha_commands(d->cfg.rules, protocol);
   d->cfg.protocol = protocol;
   d->blocks.assign(this->readback_(*d)->nblocks, BlockState{});
   this->log_(5, "dev %u: '%s' control profile bound to protocol %u", index, p.name, protocol);
@@ -437,7 +503,7 @@ Verdict ControlCore::write(uint8_t device, uint16_t start, const uint16_t *value
   Check c;
   if (authorized) {
     const Dev *d = this->find_(device);
-    c = check_rules(d != nullptr ? d->cfg.rules : std::vector<Rule>{}, start, values, count);
+    c = check_rules(d != nullptr ? web_rules(d->cfg.rules) : std::vector<Rule>{}, start, values, count);
     if (c.verdict == Verdict::OK && !this->online_(device))
       c.verdict = Verdict::OFFLINE;
   } else {
@@ -1085,7 +1151,7 @@ bool ControlCore::is_routine_(uint8_t device, uint16_t addr) const {
   const Dev *d = this->find_(device);
   if (d == nullptr)
     return false;
-  for (const auto &r : d->cfg.rules)
+  for (const auto &r : web_rules(d->cfg.rules))
     if (addr >= r.address && static_cast<uint32_t>(addr) < static_cast<uint32_t>(r.address) + r.count)
       return true;
   return false;
@@ -1283,7 +1349,7 @@ Verdict ControlCore::setup_apply(uint8_t device, const std::vector<SetupReg> &re
   for (const SetupReg &reg : regs) {
     if (this->is_routine_(device, reg.address)) {
       const uint16_t v = reg.value;
-      Check rc = check_rules(this->find_(device)->cfg.rules, reg.address, &v, 1);
+      Check rc = check_rules(web_rules(this->find_(device)->cfg.rules), reg.address, &v, 1);
       if (rc.verdict != Verdict::OK)
         return this->reject_setup_(rc.verdict, "range:%u", reg.address);
       continue;
@@ -1429,7 +1495,8 @@ void ControlCore::drain_setup_() {
 // ---- on-demand reads ------------------------------------------------------------------------------
 
 bool ControlCore::is_diagnostic_read(uint16_t addr) {
-  static const uint16_t DIAG[] = {30644, 30051, 32310, 32311, 30036, 30037, 30500, 30502, 30643};
+  static const uint16_t DIAG[] = {30644, 30051, 32310, 32311, 30036, 30037, 30500, 30502, 30643,
+                                  13080, 31211, 31213, 32998};  // EMS time left, PV shutdown, behaviour when empty, grid import limit
   for (uint16_t a : DIAG)
     if (a == addr)
       return true;
@@ -1711,7 +1778,7 @@ Verdict ControlCore::setup_start(uint8_t device, const char *source) {
     r.key = "power_switch";
     dedicated.push_back(r);
   }
-  Check c = check_rules(dedicated.empty() ? d->cfg.rules : dedicated, reg, &v, 1);
+  Check c = check_rules(dedicated.empty() ? web_rules(d->cfg.rules) : dedicated, reg, &v, 1);
   if (c.verdict == Verdict::OK && !this->online_(device))
     c.verdict = Verdict::OFFLINE;
   if (c.verdict != Verdict::OK)

@@ -84,6 +84,8 @@ class SungrowControl : public Component {
 
   // ---- API ---------------------------------------------------------------------------------
   void set_enabled(bool on);
+  /// Write the switch state to flash now.
+  void store_enabled();
   bool is_enabled() const { return this->core_.enabled(); }
   bool default_verify() const { return this->default_verify_; }
   ControlCore &core() { return this->core_; }

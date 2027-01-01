@@ -1,4 +1,6 @@
 #include "sungrow_modbus_tcp.h"
+#include "../sungrow_modbus/profiles.h"
+#include "tcp_diagnostic_history.h"
 
 #include <cerrno>
 #include <cstdio>
@@ -150,6 +152,7 @@ bool SungrowModbusTcp::start_() {
     return true;
   this->listener_ = socket::socket_ip_loop_monitored(SOCK_STREAM, 0);
   if (this->listener_ == nullptr) {
+    diagnostic_history.push(millis(), DiagnosticKind::SOCKET_ERROR);
     ESP_LOGW(TAG, "Socket create failed: errno %d", errno);
     this->next_listen_retry_ = millis() + 10000;
     this->status_set_warning();
@@ -165,6 +168,7 @@ bool SungrowModbusTcp::start_() {
   // Small backlog: connections above max_clients are accepted and closed at once.
   ok = ok && this->listener_->listen(2) == 0;
   if (!ok) {
+    diagnostic_history.push(millis(), DiagnosticKind::SOCKET_ERROR);
     ESP_LOGW(TAG, "Listen on :%u failed: errno %d (retry in 10 s)", this->port_, errno);
     this->listener_.reset();
     this->next_listen_retry_ = millis() + 10000;
@@ -177,6 +181,8 @@ bool SungrowModbusTcp::start_() {
 }
 
 void SungrowModbusTcp::stop_() {
+  for (const auto &client : this->clients_)
+    diagnostic_history.push(millis(), DiagnosticKind::DISCONNECTED, client->diagnostic_id);
   this->clients_.clear();  // socket destructors close
   this->listener_.reset();
 }
@@ -217,6 +223,20 @@ void SungrowModbusTcp::dump_config() {
 
 const Signal *SungrowModbusTcp::get_signal(uint8_t device, uint16_t sigid) {
   return this->dm_ != nullptr ? this->dm_->store().get(device, sigid) : nullptr;
+}
+
+bool SungrowModbusTcp::ems_write_ms(const UnitTarget &t, uint32_t *ms) {
+#ifdef USE_SUNGROW_MODBUS_TCP_HUB
+  return this->hub_ != nullptr && this->hub_->master().ems_write_ms(t.rtu_address, ms);
+#else
+  (void) t;
+  (void) ms;
+  return false;
+#endif
+}
+
+int SungrowModbusTcp::alias_read(uint8_t unit, uint8_t fc, uint16_t wire, uint16_t count, uint16_t *words) {
+  return ::p997::alias_read(unit, fc, wire, count, words);
 }
 
 Backend::Resolve SungrowModbusTcp::resolve_unit(uint8_t unit, UnitTarget *out) {
@@ -360,17 +380,20 @@ void SungrowModbusTcp::accept_() {
       uint32_t ip = 0;
       // IPv6 peers (not v4-mapped) are always refused when an allow-list is set.
       if (!peer_ipv4(addr, &ip) || !ip_allowed(this->allow_, ip)) {
+        diagnostic_history.push(millis(), DiagnosticKind::REFUSED_IP);
         ESP_LOGW(TAG, "Refused %s (not in allowed_ips)", peer);
         this->stats_.rejected++;
         continue;  // destructor closes
       }
     }
     if (this->clients_.size() >= this->max_clients_) {
+      diagnostic_history.push(millis(), DiagnosticKind::REFUSED_LIMIT);
       ESP_LOGW(TAG, "Max clients (%u), refusing %s", this->max_clients_, peer);
       this->stats_.rejected++;
       continue;
     }
     if (sock->setblocking(false) != 0) {
+      diagnostic_history.push(millis(), DiagnosticKind::SOCKET_ERROR);
       ESP_LOGW(TAG, "setblocking failed for %s", peer);
       continue;
     }
@@ -382,6 +405,10 @@ void SungrowModbusTcp::accept_() {
     c->last_activity = millis();
     std::memcpy(c->peer, peer, sizeof(peer));
     ESP_LOGD(TAG, "Client %s connected", c->peer);
+    c->diagnostic_id = this->next_diagnostic_id_++;
+    if (this->next_diagnostic_id_ == 0)
+      this->next_diagnostic_id_ = 1;
+    diagnostic_history.push(c->last_activity, DiagnosticKind::CONNECTED, c->diagnostic_id);
     this->clients_.push_back(std::move(c));
     this->publish_clients_();
   }
@@ -408,7 +435,24 @@ bool SungrowModbusTcp::flush_(Client &c) {
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
       return true;  // retry next loop
+    diagnostic_history.push(millis(), DiagnosticKind::SOCKET_ERROR, c.diagnostic_id);
     return false;
+  }
+  if (c.tx_len >= 8) {
+    const uint32_t now = millis();
+    const uint8_t fc = c.tx[7] & 0x7f;
+    if ((c.tx[7] & 0x80) != 0 && c.tx_len >= 9) {
+      const uint8_t ex = c.tx[8];
+      const bool write = fc == FC_WRITE_SINGLE_COIL || fc == FC_WRITE_SINGLE || fc == FC_WRITE_MULTIPLE;
+      const bool refused = write && (ex == EX_ILLEGAL_FUNCTION || ex == EX_ILLEGAL_ADDRESS || ex == EX_ILLEGAL_VALUE);
+      diagnostic_history.push(now, refused ? DiagnosticKind::WRITE_REFUSED : DiagnosticKind::EXCEPTION,
+                              c.diagnostic_id, c.tx[6], fc, ex, c.req_address, c.req_count);
+    } else if (fc == FC_WRITE_SINGLE || fc == FC_WRITE_MULTIPLE || fc == FC_WRITE_SINGLE_COIL ||
+               !c.diagnostic_ok_sampled || now - c.last_diagnostic_ok >= 5000) {
+      diagnostic_history.push(now, DiagnosticKind::REPLY_OK, c.diagnostic_id, c.tx[6], fc);
+      c.diagnostic_ok_sampled = true;
+      c.last_diagnostic_ok = now;
+    }
   }
   c.tx_len = c.tx_off = 0;
   return true;
@@ -428,6 +472,8 @@ void SungrowModbusTcp::start_passthrough_(Client &c, const Frame &f, const Decis
       c.pend_id = id;
       c.pend_hdr = f.hdr;
       c.pend_count = d.count;
+      c.pend_fault_mask = d.fn == FC_READ_INPUT && d.rtu_address == 1 && d.count == 2 &&
+                          (d.start == 13056 || d.start == 13060 || d.start == 13064);
       // A pending request times out after 5 s (exception 4, as stock), even when the RS485
       // queue is longer than that under load.
       c.pend_deadline = now + PASSTHROUGH_TIMEOUT_MS;
@@ -511,6 +557,9 @@ void SungrowModbusTcp::on_passthrough_done_(uint32_t id, bool ok, const uint8_t 
     if (c.pend_write)
       continue;
     c.pending = false;
+    if (c.pend_fault_mask && ok && nregs == 2 &&
+        (!data || (data[0] == 255 && data[1] == 255 && data[2] == 255 && data[3] == 255)))
+      ok = false;
     size_t n = build_passthrough_reply(c.pend_hdr, ok, data, nregs, c.pend_count, this->out_);
     if (ok && nregs == c.pend_count)
       this->stats_.requests++;
@@ -538,11 +587,13 @@ bool SungrowModbusTcp::service_(Client &c, uint32_t now) {
     }
     if (errno == EAGAIN || errno == EWOULDBLOCK)
       break;
+    diagnostic_history.push(now, DiagnosticKind::SOCKET_ERROR, c.diagnostic_id);
     ESP_LOGD(TAG, "Client %s read error %d", c.peer, errno);
     return false;
   }
 
   if (c.pending && (int32_t) (now - c.pend_deadline) >= 0) {
+    diagnostic_history.push(now, DiagnosticKind::REQUEST_TIMEOUT, c.diagnostic_id, c.pend_hdr.unit, c.pend_hdr.fc);
     if (c.pend_write) {
       ESP_LOGW(TAG, "%s: write timed out", c.peer);
     } else {
@@ -565,18 +616,38 @@ bool SungrowModbusTcp::service_(Client &c, uint32_t now) {
     if (st == FrameAssembler::Status::NEED_MORE)
       break;
     if (st == FrameAssembler::Status::BAD) {
+      diagnostic_history.push(now, DiagnosticKind::BAD_HEADER, c.diagnostic_id);
       ESP_LOGW(TAG, "Client %s: bad MBAP header, closing", c.peer);
       this->stats_.dropped++;
       return false;
     }
+    if (c.waiting && now - c.wait_checked < 20)
+      break;
     size_t out_len = 0;
 #ifdef USE_SUNGROW_DEBUG
-    if (this->frame_observer_)
+    if (this->frame_observer_ && !c.waiting)
       this->frame_observer_(0, c.peer, f.pdu - MBAP_HEADER_LEN, f.total_len);
 #endif
     this->current_ = &c;
+    this->opt_.now_ms = millis();
     Decision d = handle_frame(f, *this, this->opt_, this->out_, &out_len);
     this->current_ = nullptr;
+    if (d.kind == Decision::WAIT) {
+      if (!c.waiting) {
+        c.waiting = true;
+        c.wait_since = now;
+      }
+      c.wait_checked = now;
+      if (now - c.wait_since < FRESH_WAIT_MS)
+        break;  // the frame stays queued
+      d.kind = Decision::REPLY;
+      d.exception = EX_DEVICE_FAILURE;
+      out_len = build_exception(f.hdr, d.exception, this->out_);
+    }
+    c.waiting = false;
+    const bool ranged = f.pdu != nullptr && f.pdu_len >= 5;
+    c.req_address = ranged ? static_cast<uint16_t>(f.pdu[1] << 8 | f.pdu[2]) : 0;
+    c.req_count = !ranged ? 0 : f.hdr.fc == FC_WRITE_SINGLE || f.hdr.fc == FC_WRITE_SINGLE_COIL ? 1 : static_cast<uint16_t>(f.pdu[3] << 8 | f.pdu[4]);
     switch (d.kind) {
       case Decision::REPLY:
         if (d.exception != EX_NONE) {
@@ -595,6 +666,7 @@ bool SungrowModbusTcp::service_(Client &c, uint32_t now) {
         break;
       case Decision::DROP:
       default:
+        diagnostic_history.push(now, DiagnosticKind::DROPPED, c.diagnostic_id, f.hdr.unit, f.hdr.fc);
         this->stats_.dropped++;
 #ifdef USE_SUNGROW_DEBUG
         if (this->frame_observer_)
@@ -627,6 +699,7 @@ void SungrowModbusTcp::loop() {
       if (this->service_(*this->clients_[i], now)) {
         i++;
       } else {
+        diagnostic_history.push(now, DiagnosticKind::DISCONNECTED, this->clients_[i]->diagnostic_id);
         this->clients_.erase(this->clients_.begin() + i);
         changed = true;
       }

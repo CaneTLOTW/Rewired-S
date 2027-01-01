@@ -1,4 +1,7 @@
 #include "sungrow_mqtt.h"
+#ifdef USE_ESP32
+#include "../sungrow_modbus/profiles.h"
+#endif
 
 #include <cctype>
 #include <cmath>
@@ -195,6 +198,13 @@ bool SungrowMqttComponent::apply_settings(const MqttSettings &s, std::string *wh
 }
 
 void SungrowMqttComponent::reset_publish_state_() {
+#ifdef USE_ESP32
+  // Never send deletions to a different broker.
+  profile_published_.clear();
+  profile_removed_.clear();
+  profile_refresh_ = true;
+#endif
+  this->sbh_extra_cycle_.reset();
   for (auto &d : this->pubs_) {
     d.discovery_done = false;
     d.configured.clear();
@@ -496,6 +506,10 @@ void SungrowMqttComponent::loop() {
     this->enqueue_full_refresh_();
   }
   this->drain_refresh_();
+  this->publish_sbh_extra_(now);
+#ifdef USE_ESP32
+  publish_profiles_(now);
+#endif
 
   // NO night retraction: a device that goes offline keeps all its retained discovery configs; only
   // its availability flips to "offline" (in sync_inventory_). We NEVER auto-delete a device that
@@ -818,7 +832,120 @@ void SungrowMqttComponent::drain_refresh_() {
   }
 }
 
+#ifdef USE_ESP32
+static std::string profile_quote(const std::string &text) {
+  std::string out = "\"";
+  json_escape(out, text.c_str());
+  return out + "\"";
+}
+
+static std::string profile_config(const ::p997::Row &r, const std::string &node,
+                                  const std::string &status, const std::string &state) {
+  const auto group = r.device.empty() ? std::string("Registers") : r.device;
+  std::string j = "{\"name\":" + profile_quote(r.name.empty() ? r.id : r.name);
+  j += ",\"unique_id\":" + profile_quote(node + "_" + r.id);
+  j += ",\"state_topic\":" + profile_quote(state);
+  j += ",\"availability_mode\":\"all\",\"availability\":[{\"topic\":" + profile_quote(status);
+  j += "},{\"topic\":" + profile_quote(state);
+  j += ",\"value_template\":\"{{ 'offline' if value == 'None' else 'online' }}\"}]";
+  j += ",\"expire_after\":" + std::to_string(60 + 3 * r.interval);
+  j += ",\"suggested_display_precision\":" + std::to_string(r.precision);
+  if (!r.symbol.empty()) j += ",\"unit_of_measurement\":" + profile_quote(r.symbol);
+  if (!r.device_class.empty()) j += ",\"device_class\":" + profile_quote(r.device_class);
+  if (!r.state_class.empty()) j += ",\"state_class\":" + profile_quote(r.state_class);
+  j += ",\"device\":{\"identifiers\":[" + profile_quote(node + "_" + group);
+  j += "],\"name\":" + profile_quote(group) + ",\"manufacturer\":\"Sungrow\"}}";
+  return j;
+}
+
+void SungrowMqttComponent::publish_profiles_(uint32_t now) {
+  if (now - profile_tick_ < 50 || !outbox_has_room_()) return;
+  profile_tick_ = now;
+  const auto &rows = ::p997::active_rows();
+  const auto revision = ::p997::revision();
+  if (rows.empty() && profile_published_.empty() && profile_removed_.empty()) return;
+  const auto dongle = dongle_id_();
+  if (dongle.empty() || dongle == "sungrow") return;
+  const auto node = "profile_" + dongle;
+  const auto root = prefix_ + "/sensor/" + node + "/";
+  if (profile_refresh_ || revision != profile_revision_) {
+    for (const auto &entry : profile_published_) profile_removed_.insert(entry.first);
+    profile_published_.clear();
+    for (const auto &r : rows) {
+      if (!r.enabled || !r.mqtt) continue;
+      profile_removed_.erase(r.id);
+      profile_published_.emplace(r.id, ProfilePublish{});
+    }
+    profile_cursor_ = 0;
+    profile_revision_ = revision;
+    profile_refresh_ = false;
+  }
+
+  // At most two config/state pairs per tick, including retained deletions.
+  size_t budget = 2;
+  while (!profile_removed_.empty() && budget) {
+    const auto base = root + *profile_removed_.begin();
+    if (!outbox_has_room_() || publish_(base + "/config", "", 1, true) < 0 ||
+        publish_(base + "/state", "", 1, true) < 0) return;
+    profile_removed_.erase(profile_removed_.begin());
+    --budget;
+  }
+  for (size_t i = 0; i < rows.size() && budget; ++i) {
+    const auto &r = rows[profile_cursor_];
+    profile_cursor_ = (profile_cursor_ + 1) % rows.size();
+    if (!r.enabled || !r.mqtt) continue;
+    auto &p = profile_published_[r.id];
+    const uint32_t elapsed = now - p.last;
+    if (p.sent && p.valid == r.valid && elapsed < uint32_t(r.interval) * 1000U) continue;
+    if (!outbox_has_room_()) return;
+    const auto base = root + r.id;
+    const auto state = base + "/state";
+    if (!p.configured) {
+      if (publish_(base + "/config", profile_config(r, node, status_topic_(), state), 1, true) < 0) return;
+      p.configured = true;
+    }
+    char payload[64] = "None";
+    if (r.valid) snprintf(payload, sizeof(payload), "%.*f", r.precision, r.value);
+    if (p.sent && p.payload == payload && elapsed < 30000) continue;
+    if (publish_(state, payload, 1, true) < 0) return;
+    p.payload = payload;
+    p.last = now;
+    p.sent = true;
+    p.valid = r.valid;
+    --budget;
+  }
+}
+#endif
+
+void SungrowMqttComponent::publish_sbh_extra_(uint32_t now) {
+  if (!this->sbh_extra_discovery_ || this->sbh_extra_provider_ == nullptr || !this->outbox_has_room_())
+    return;
+  for (const auto &d : this->pubs_) {
+    if (d.family != Family::BATTERY || d.address != 200 || !d.online ||
+        !d.discovery_done || d.device_slug.empty())
+      continue;
+    this->sbh_extra_cycle_.step(
+        now, this->sbh_extra_provider_,
+        [this, &d](const SbhExtraSignal &signal) {
+          const SensorMeta meta{signal.wire, signal.name, signal.slug, "", 1.0f,
+                                "", "", 0, 0.0f, false, nullptr, true};
+          return this->publish_(this->config_topic_(d.device_slug, signal.slug),
+                                this->build_config_json_(d, meta, SBH_EXTRA_EXPIRE_SECONDS), 1, true) >= 0;
+        },
+        [this, &d](const SbhExtraSignal &signal, uint32_t value) {
+          return this->outbox_has_room_() &&
+                 this->publish_(this->state_topic_(d.device_slug, signal.slug),
+                                "{\"value\":" + std::to_string(value) + "}", 1, false) >= 0;
+        });
+    return;
+  }
+}
+
 void SungrowMqttComponent::republish_all_(bool include_states) {
+  this->sbh_extra_cycle_.reset();
+#ifdef USE_ESP32
+  profile_refresh_ = true;
+#endif
   // Broker reconnect / HA birth: re-publish ONLY the settled set. Each already-published device
   // keeps its final slug and clears `configured` so backfill re-sends each retained config (and a
   // current state) over the following loops, outbox-paced, overwriting in place with no retract.
@@ -929,7 +1056,8 @@ void SungrowMqttComponent::drain_dirty_() {
 // JSON builders
 // ---------------------------------------------------------------------------------------------
 
-std::string SungrowMqttComponent::build_config_json_(const DevicePub &d, const SensorMeta &m) const {
+std::string SungrowMqttComponent::build_config_json_(const DevicePub &d, const SensorMeta &m,
+                                                      uint8_t expire_after) const {
   const std::string uid = slugify_alnum(d.device_slug + "_" + m.slug, true);
   // An enum read is presented as TEXT (its value is the decoded label), like a string signal.
   const bool text_like = m.is_string || m.enum_map != nullptr;
@@ -942,8 +1070,10 @@ std::string SungrowMqttComponent::build_config_json_(const DevicePub &d, const S
   j += "\",";
   j += "\"state_topic\":\"" + this->state_topic_(d.device_slug, m.slug) + "\",";
   j += "\"unique_id\":\"" + uid + "\",";
-  if (m.diagnostic)  // group==static -> HA puts it under the device's Diagnostic section
+  if (m.diagnostic)
     j += "\"entity_category\":\"diagnostic\",";
+  if (expire_after != 0)
+    j += "\"expire_after\":" + std::to_string(expire_after) + ",";
 
   // value_template (mirror winet homeassistant.ts)
   if (text_like) {

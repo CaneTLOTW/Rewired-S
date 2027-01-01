@@ -185,6 +185,21 @@ struct LinkStats {
 
 using AdhocCallback = std::function<void(bool ok, const uint8_t *data, uint16_t nregs)>;
 
+enum class SbhProbeSubmit : uint8_t { QUEUED, INVALID, COOLDOWN, BUSY };
+enum class SbhProbeStatus : uint8_t { OK, EXCEPTION, TIMEOUT, CRC_ERROR };
+
+struct SbhProbeResult {
+  SbhProbeStatus status;
+  uint8_t fn;
+  uint16_t wire_start;
+  uint16_t count;
+  uint8_t exception;
+  /// CRC-validated RTU response, including address, function and CRC. Borrowed during callback only.
+  const uint8_t *frame;
+  size_t frame_size;
+};
+using SbhProbeCallback = std::function<void(const SbhProbeResult &)>;
+
 enum class WriteStatus : uint8_t {
   QUEUED,           ///< submit_write(): accepted, the callback follows
   OK,               ///< echo received (and the read-back matched, with verify)
@@ -433,6 +448,11 @@ class ModbusMaster {
   /// cb(ok, data, nregs): data = big-endian registers, valid only during the callback.
   /// Returns false if the queue is full or the arguments are invalid.
   bool read_registers(uint8_t addr, uint8_t fn, uint16_t start, uint16_t count, AdhocCallback cb);
+  // Background reads use wire addresses and never change discovery or health statistics.
+  bool read_profile(uint8_t addr, uint8_t fn, uint16_t wire, uint16_t count, AdhocCallback cb);
+  /// One outstanding read to RTU slave 200. Wire address is zero-based.
+  /// Only QUEUED calls cb. Call on the same thread as tick().
+  SbhProbeSubmit submit_sbh_probe(int fn, int wire_start, int count, SbhProbeCallback cb);
   /// Queue a register write (start = 1-based table address, wire = start - 1). Returns QUEUED
   /// (cb follows exactly once) or the rejection (cb is not called). Writes go out before
   /// ad-hoc reads and cyclic polls. Callers gate what may be written (sungrow_control).
@@ -441,6 +461,14 @@ class ModbusMaster {
   /// Whether a write to this slave would be accepted now (known, table active, online).
   bool can_write(uint8_t addr) const;
   const WriteStats &write_stats() const { return this->wstats_; }
+  /// Bus time at which the last EMS write (mode, command, power: 13050..13052) to `addr` ended,
+  /// whatever its outcome: a write that timed out may still have been applied. false = none.
+  bool ems_write_ms(uint8_t addr, uint32_t *ms) const {
+    if (!this->ems_written_ || this->ems_addr_ != addr)
+      return false;
+    *ms = this->ems_write_ms_;
+    return true;
+  }
   size_t writes_pending() const { return this->writes_.size(); }
 
   std::vector<Device> &devices() { return this->devices_; }
@@ -492,14 +520,15 @@ class ModbusMaster {
   enum class TxState : uint8_t { IDLE, WAIT };
   /// INVTYPE: the one fn 3 read of 30644 after a successful devinfo probe.
   /// SEARCH: the broadcast inverter search (slave 0, 30035).
-  enum class Kind : uint8_t { POLL, DISCOVERY, PROBE, ADHOC, WRITE, VERIFY, INVTYPE, SEARCH };
+  enum class Kind : uint8_t { POLL, DISCOVERY, PROBE, ADHOC, WRITE, VERIFY, INVTYPE, SEARCH, SBH_PROBE, PROFILE };
   struct Txn {
     Kind kind{Kind::POLL};
+    bool background() const { return kind == Kind::SBH_PROBE || kind == Kind::PROFILE; }
     int dev{-1};       ///< index into devices_ (-1: ad-hoc to an unknown address)
     int job{-1};       ///< POLL/PROBE: job index
     uint8_t addr{1};
     uint8_t fn{4};
-    uint16_t start{0}; ///< 1-based
+    uint16_t start{0}; ///< 1-based except background reads (wire addresses)
     uint16_t count{0};
     uint8_t attempts{0};
     uint32_t plan_gen{0};   ///< POLL: Device::plan_gen_ when it was taken
@@ -542,6 +571,7 @@ class ModbusMaster {
   void finish_ok_(uint32_t now);
   void finish_exception_(uint32_t now, uint8_t code);
   void finish_fail_(uint32_t now, bool crc);
+  void finish_sbh_probe_(const Txn &t, SbhProbeStatus status, uint8_t exception = 0);
   void attempt_failed_(uint32_t now, bool crc);
   void set_online_(Device &d, bool online, uint32_t now);
   void activate_table_(Device &d, const RegisterTable *t, uint32_t now);
@@ -579,7 +609,7 @@ class ModbusMaster {
   bool inverter_online_() const;
   /// An auto-discovered inverter answered: remember its address.
   void remember_(const Device &d);
-  void write_done_(uint32_t now);
+  void write_done_(const Txn &t, uint32_t now);
 
   Transport *transport_{nullptr};
   SignalStore *store_{nullptr};
@@ -613,9 +643,15 @@ class ModbusMaster {
   mutable std::vector<std::pair<uint8_t, uint16_t>> device_ids_;  ///< config index -> device_id()
   mutable uint16_t next_device_id_{1};
   std::deque<Txn> adhoc_;
+  bool sbh_probe_finished_{false};
+  uint32_t sbh_probe_end_ms_{0};
+  SbhProbeCallback sbh_probe_cb_;
   std::deque<Txn> writes_;  ///< WRITE / VERIFY, served first
   std::vector<RateEntry> rate_;
   WriteStats wstats_;
+  bool ems_written_{false};
+  uint8_t ems_addr_{0};
+  uint32_t ems_write_ms_{0};
   uint32_t settle_until_{0};
   bool settle_active_{false};
 

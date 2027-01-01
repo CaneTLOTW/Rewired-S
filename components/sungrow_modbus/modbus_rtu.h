@@ -84,6 +84,8 @@ class ResponseParser {
   /// Register payload of an OK fn 3/4 reply (big-endian registers, 2*nregs bytes).
   const uint8_t *data() const { return this->buf_ + 3; }
   uint16_t nregs() const { return this->nregs_; }
+  /// Complete response with CRC, valid until the next begin(); nullptr while incomplete.
+  const uint8_t *validated_frame() const { return this->status_ == ParseStatus::INCOMPLETE ? nullptr : this->buf_; }
   uint8_t exception_code() const { return this->exception_; }
   /// CRC failures seen while scanning in this transaction (a candidate frame of the right
   /// shape whose CRC did not match).

@@ -5,6 +5,7 @@
 
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#include "esphome/core/preferences.h"
 
 namespace esphome {
 namespace sungrow_control {
@@ -19,6 +20,7 @@ static constexpr uint32_t CLOCK_RETRY_MS = 10UL * 60UL * 1000UL;
 void WritesEnabledSwitch::write_state(bool state) {
   this->parent_->set_enabled(state);
   this->publish_state(state);
+  this->parent_->store_enabled();
 }
 #endif
 
@@ -52,6 +54,13 @@ void SungrowControl::set_enabled(bool on) {
   if (this->enable_switch_ != nullptr && this->enable_switch_->state != on)
     this->enable_switch_->publish_state(on);
 #endif
+}
+
+void SungrowControl::store_enabled() {
+  // publish_state() only queues the restore value (flushed once a minute by default). Without
+  // this, a power cut soon after switching off would bring the writes back on.
+  if (!global_preferences->sync())
+    ESP_LOGE(TAG, "Write switch state not stored, it may be different after a restart");
 }
 
 void SungrowControl::setup() {

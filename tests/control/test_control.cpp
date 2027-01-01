@@ -558,6 +558,131 @@ TEST(mbtcp_write_end_to_end) {
   CHECK(r.inv.tx.size() - sent <= 1u);  // at most an offline probe
 }
 
+#ifdef USE_SUNGROW_HA_COMMANDS
+TEST(home_assistant_commands_write) {
+  Rig r(true, Profile::HYBRID, 3);
+  TcpGate be(&r.store, &r.ctl);
+  tcp::UnitTarget tgt;
+  tgt.device = 0;
+  tgt.table = dm::tcpslave_table_for_dev_type(35);
+  tgt.rtu_address = 1;
+  be.add_unit(1, tgt);
+  auto fn6 = [](uint16_t wire, uint16_t value) {
+    return std::vector<uint8_t>{0, 9, 0, 0, 0, 6, 1, 6, static_cast<uint8_t>(wire >> 8), static_cast<uint8_t>(wire),
+                                static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
+  };
+  const std::vector<std::pair<uint16_t, std::vector<uint16_t>>> cmds = {
+      {12999, {0xCE, 0xCF}}, {13001, {0, 1, 2, 3}}, {13010, {0x55, 0xAA}}, {30229, {0x55, 0xAA}}};
+  for (const auto &c : cmds) {
+    r.ctl.set_enabled(false);
+    auto rep = mbtcp(r, be, fn6(c.first, c.second.front()));
+    CHECK(rep.size() == 9 && rep[8] == 0x01);
+    r.ctl.set_enabled(true);
+    for (uint16_t v : c.second) {
+      r.run(1200);  // one write per register and second
+      CHECK(mbtcp(r, be, fn6(c.first, v)) == fn6(c.first, v));
+      CHECK_EQ(r.inv.hold[c.first + 1], v);
+    }
+    const int writes = r.inv.writes;
+    for (uint16_t v : {4, 84, 86, 169, 171, 205, 208, 65535}) {
+      rep = mbtcp(r, be, fn6(c.first, v));
+      CHECK(rep.size() == 9 && rep[8] == 0x03);
+    }
+    CHECK_EQ(r.inv.writes, writes);
+  }
+  // Two neighbours in one frame stay refused, as 13001 is no command.
+  auto rep2 = mbtcp(r, be, {0, 9, 0, 0, 0, 11, 1, 16, 0x32, 0xC7, 0, 2, 4, 0, 0xCF, 0, 1});
+  CHECK(rep2.size() == 9 && rep2[8] == 0x02);
+  // Not through the web interface, whatever the write switch says.
+  for (const auto &c : cmds) {
+    const uint16_t v = c.second.front();
+    CHECK(r.ctl.write(0, c.first + 1, &v, 1, false, "web", nullptr, {}, true) == Verdict::NOT_ALLOWED);
+  }
+  // Bound late: allowed with protocol 3, refused again with another one.
+  uint16_t start = 0xCF;
+  Rig late(true, Profile::HYBRID, 0);
+  late.ctl.set_enabled(true);
+  CHECK(late.ctl.check(0, 13000, &start, 1).verdict == Verdict::NOT_ALLOWED);
+  late.ctl.bind_protocol(0, 3);
+  CHECK(late.ctl.check(0, 13000, &start, 1).verdict == Verdict::OK);
+  late.ctl.bind_protocol(0, 4);
+  CHECK(late.ctl.check(0, 13000, &start, 1).verdict == Verdict::NOT_ALLOWED);
+  Rig sg(true, Profile::STRING, 3);
+  sg.ctl.set_enabled(true);
+  CHECK(sg.ctl.check(0, 13000, &start, 1).verdict == Verdict::NOT_ALLOWED);
+  // Read only: grid import limit and PV shutdown.
+  for (uint16_t wire : {32997, 31210, 31212}) {
+    const auto rep = mbtcp(r, be, fn6(wire, 0xAA));
+    CHECK(rep.size() == 9 && rep[8] == 0x02);
+  }
+}
+#else
+TEST(home_assistant_commands_write_disabled_by_default) {
+  Rig r(true, Profile::HYBRID, 3);
+  r.ctl.set_enabled(true);
+  uint16_t value = 0xCF;
+  CHECK(r.ctl.check(0, 13000, &value, 1).verdict == Verdict::NOT_ALLOWED);
+}
+#endif
+
+#ifdef USE_SUNGROW_EMS_HEARTBEAT
+TEST(evcc_heartbeat_write) {
+  Rig r(true, Profile::HYBRID, 3);
+  TcpGate be(&r.store, &r.ctl);
+  tcp::UnitTarget tgt;
+  tgt.device = 0;
+  tgt.table = dm::tcpslave_table_for_dev_type(35);
+  tgt.rtu_address = 1;
+  be.add_unit(1, tgt);
+  auto fn6 = [](uint16_t wire, uint16_t value) {
+    return std::vector<uint8_t>{0, 9, 0, 0, 0, 6, 1, 6, static_cast<uint8_t>(wire >> 8), static_cast<uint8_t>(wire),
+                                static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value)};
+  };
+  auto rep = mbtcp(r, be, fn6(13079, 20));  // switch off
+  CHECK(rep.size() == 9 && rep[8] == 0x01);
+  r.ctl.set_enabled(true);
+  CHECK(mbtcp(r, be, fn6(13079, 20)) == fn6(13079, 20));
+  CHECK_EQ(r.inv.hold[13080], 20);
+  const int writes = r.inv.writes;
+  for (uint16_t v : {0, 1, 19, 21, 60, 1000, 65535}) {
+    rep = mbtcp(r, be, fn6(13079, v));
+    CHECK(rep.size() == 9 && rep[8] == 0x03);
+  }
+  for (uint16_t wire : {13078, 13080}) {
+    rep = mbtcp(r, be, fn6(wire, 20));
+    CHECK(rep.size() == 9 && rep[8] == 0x02);
+  }
+  // FC16 13079..13080 = 20, 20: the second register is not writable, so nothing is sent.
+  rep = mbtcp(r, be, {0, 9, 0, 0, 0, 11, 1, 16, 0x33, 0x17, 0, 2, 4, 0, 20, 0, 20});
+  CHECK(rep.size() == 9 && rep[8] == 0x02);
+  CHECK_EQ(r.inv.writes, writes);
+  // A single-register FC16 follows the same rule.
+  r.run(1100);
+  rep = mbtcp(r, be, {0, 9, 0, 0, 0, 9, 1, 16, 0x33, 0x17, 0, 1, 2, 0, 20});
+  CHECK(rep.size() == 12 && rep[7] == 16);
+  rep = mbtcp(r, be, {0, 9, 0, 0, 0, 9, 1, 16, 0x33, 0x17, 0, 1, 2, 0, 21});
+  CHECK(rep.size() == 9 && rep[8] == 0x03);
+  // Late protocol detection keeps the address. String inverters never accept it.
+  Rig late;
+  late.ctl.set_enabled(true);
+  const uint16_t beat = 20;
+  late.ctl.bind_protocol(0, 5);
+  CHECK(late.ctl.check(0, 13080, &beat, 1).verdict == Verdict::OK);
+  late.ctl.bind_protocol(0, 3);
+  CHECK(late.ctl.check(0, 13080, &beat, 1).verdict == Verdict::OK);
+  Rig sg(true, Profile::STRING);
+  sg.ctl.set_enabled(true);
+  CHECK(sg.ctl.check(0, 13080, &beat, 1).verdict == Verdict::NOT_ALLOWED);
+}
+#else
+TEST(evcc_heartbeat_write_disabled_by_default) {
+  Rig r(true, Profile::HYBRID, 3);
+  r.ctl.set_enabled(true);
+  uint16_t value = 20;
+  CHECK(r.ctl.check(0, 13080, &value, 1).verdict == Verdict::NOT_ALLOWED);
+}
+#endif
+
 // ---- Setup / Installer ------------------------------------------------------------------------
 
 // A plausible str_pv / unit protection block 32318..32329 (0.1 V / 0.01 Hz): recovery OV/UV/OF/UF,

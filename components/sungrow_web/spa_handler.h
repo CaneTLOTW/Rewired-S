@@ -28,6 +28,17 @@ namespace sungrow_web {
 
 class SungrowWeb;
 
+#ifdef SUNGROW_WEB_READ_KEY
+/// GET /read/interface[?from=N][&start=1] and GET /read/modbus with the header X-Read-Key, outside
+/// the web login (read_access.h).
+class ReadHandler : public AsyncWebHandler {
+ public:
+  bool canHandle(AsyncWebServerRequest *request) const override;
+  void handleRequest(AsyncWebServerRequest *request) override;
+  bool isRequestHandlerTrivial() const override { return true; }
+};
+#endif
+
 class SpaHandler : public AsyncWebHandler {
  public:
   explicit SpaHandler(SungrowWeb *parent) : parent_(parent) {}
@@ -108,13 +119,14 @@ class SpaHandler : public AsyncWebHandler {
   void handle_boot_slot_get_(AsyncWebServerRequest *request);
   void handle_boot_slot_post_(AsyncWebServerRequest *request);
 
+
   /// A raw text/plain POST body (setup_write / grid_read_start) while it is being received.
   struct PostBody {
     std::string data;
     size_t total{0};         ///< Content-Length
     uint32_t started_ms{0};  ///< first chunk
   };
-  static constexpr size_t BODY_MAX = 8192;
+  static constexpr size_t BODY_MAX = 12500;
   static constexpr uint32_t BODY_TTL_MS = 30000;  ///< a transfer that broke off is forgotten after this
   std::map<AsyncWebServerRequest *, PostBody> bodies_;  ///< keyed by the request being received
   std::mutex bodies_mutex_;

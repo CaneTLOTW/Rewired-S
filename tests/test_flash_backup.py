@@ -160,8 +160,45 @@ def test_download_and_assemble():
             pass
 
 
+def test_incomplete_capture():
+    with tempfile.TemporaryDirectory() as tmp:
+        dev = FakeDevice(flaky={"inactive_app": 4})
+        fb.download(None, "http://fake", tmp, fetch_fn=dev.fetch, log=lambda _: None)
+        m, data = fb.load_saved(tmp)
+        app = next(r for r in m["regions"] if r["name"] == "inactive_app")
+        check(not app["verified"], "permanent checksum mismatch recorded")
+        try:
+            fb.main(["assemble", "--out", tmp])
+            check(False, "unverified stock must stop assembly")
+        except ValueError as exc:
+            check("inactive_app" in str(exc), "failed region named")
+        check(not list(pathlib.Path(tmp).glob("restore_full*")), "no misleading recovery image")
+
+        fb.download(None, "http://fake", tmp, fetch_fn=FakeDevice().fetch, log=lambda _: None)
+        m, data = fb.load_saved(tmp)
+        for label, manifest, regions in [
+            ("missing slot", m, {k: v for k, v in data.items() if k != "inactive_app"}),
+            ("bad ptable", dict(m, partition_table_md5_ok=False), data),
+            ("missing manifest entry", dict(m, regions=[r for r in m["regions"] if r["name"] != "nvs"]), data),
+            ("omitted partition", dict(m, regions=[r for r in m["regions"] if r["name"] != "phy"]), data),
+            ("duplicate entry", dict(m, regions=m["regions"] + [m["regions"][0]]), data),
+            ("changed bytes", m, dict(data, nvs=b"X" * len(data["nvs"]))),
+        ]:
+            try:
+                fb.assemble(manifest, regions)
+                check(False, label)
+            except ValueError:
+                pass
+        try:
+            fb.main(["assemble", "--out", tmp, "--from-full"])
+            check(False, "requested full dump must exist")
+        except ValueError:
+            pass
+
+
 if __name__ == "__main__":
     test_helpers()
+    test_incomplete_capture()
     test_download_and_assemble()
     print(f"flash_backup: {len(FAILS)} failures")
     sys.exit(1 if FAILS else 0)

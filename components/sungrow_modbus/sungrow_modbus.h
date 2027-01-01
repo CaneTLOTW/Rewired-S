@@ -17,6 +17,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/preferences.h"
+#include "bus_trace.h"
 #include "master.h"
 
 #ifdef USE_BINARY_SENSOR
@@ -158,6 +159,9 @@ class SungrowModbus : public Component, public uart::UARTDevice, public Transpor
   std::vector<Entities> ent_;
   uint32_t stats_interval_ms_{30000};
   uint32_t last_stats_{0};
+  bool discarding_{false};  ///< discard_input() is reading: nobody asked for these bytes
+  uint32_t last_profile_check_{0};
+  bool profile_pending_{false};
   bool fast_loop_enabled_{false};
   HighFrequencyLoopRequester fast_loop_;  ///< held while fast_loop_enabled_ && master_.wants_fast_loop()
   // Range probe (0 = disabled); applied to the master in setup() before start().

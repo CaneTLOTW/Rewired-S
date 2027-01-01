@@ -64,6 +64,7 @@ class SungrowModbusTcp : public Component, public Backend {
   void set_stats_interval(uint32_t ms) { this->stats_interval_ms_ = ms; }
   void set_word_order(uint8_t wo) { this->opt_.word_order = static_cast<WordOrder>(wo); }
   void set_unknown_unit_exception(bool b) { this->opt_.unknown_unit_exception = b; }
+  void set_ha_read_fallback(bool b) { this->opt_.ha_read_fallback = b; }
   void set_passthrough(bool b) { this->opt_.passthrough = b; }
   void set_poll_fallback(bool b) { this->opt_.poll_fallback = b; }
   void add_allowed_ip(uint32_t addr, uint32_t mask) { this->allow_.push_back({addr & mask, mask}); }
@@ -106,10 +107,12 @@ class SungrowModbusTcp : public Component, public Backend {
   const Stats &stats() const { return this->stats_; }
 
   // ---- Backend -----------------------------------------------------------------------------
+  int alias_read(uint8_t unit, uint8_t fc, uint16_t wire, uint16_t count, uint16_t *words) override;
   Resolve resolve_unit(uint8_t unit, UnitTarget *out) override;
   const Signal *get_signal(uint8_t device, uint16_t sigid) override;
   uint8_t check_write(const UnitTarget &t, uint8_t fc, uint16_t start, const uint16_t *values,
                       uint16_t count) override;
+  bool ems_write_ms(const UnitTarget &t, uint32_t *ms) override;
 
 #ifdef USE_SUNGROW_DEBUG
   /// Debug-build frame observer (components/sungrow_debug): what 0 = request ADU, 1 = reply ADU,
@@ -132,11 +135,20 @@ class SungrowModbusTcp : public Component, public Backend {
     size_t tx_len{0};
     size_t tx_off{0};
     uint32_t last_activity{0};
+    uint32_t diagnostic_id{0};
+    uint16_t req_address{0};     ///< of the request being answered, for the diagnostic history
+    uint16_t req_count{0};
+    uint32_t last_diagnostic_ok{0};
+    bool diagnostic_ok_sampled{false};
     bool pending{false};
     uint32_t pend_id{0};
     ReqHeader pend_hdr;
     uint16_t pend_count{0};
+    bool pend_fault_mask{false};
     uint32_t pend_deadline{0};
+    bool waiting{false};         ///< first queued frame waits for fresh values (Decision::WAIT)
+    uint32_t wait_since{0};
+    uint32_t wait_checked{0};
     bool pend_write{false};      ///< pending request is a write (reply = echo)
     uint16_t pend_start{0};
     uint16_t pend_echo{0};       ///< fn 6: value, fn 16: count
@@ -194,6 +206,7 @@ class SungrowModbusTcp : public Component, public Backend {
   std::vector<std::unique_ptr<Client>> clients_;
   uint32_t next_listen_retry_{0};
   uint32_t next_pend_id_{1};
+  uint32_t next_diagnostic_id_{1};
   uint32_t last_stats_{0};
   Stats stats_;
   uint8_t out_[MAX_ADU_LEN];

@@ -21,6 +21,9 @@ void SungrowWeb::setup() {
   // SPA owns "/". Behind the web server's digest auth (add_handler wraps it in the middleware).
   if (web_server_base::global_web_server_base != nullptr) {
     web_server_base::global_web_server_base->add_handler(new SpaHandler(this));  // NOLINT
+#ifdef SUNGROW_WEB_READ_KEY
+    web_server_base::global_web_server_base->add_handler_without_auth(new ReadHandler());  // NOLINT: own key
+#endif
     ESP_LOGCONFIG(TAG, "SPA handler registered on web_server_base (owns '/').");
   } else {
     ESP_LOGE(TAG, "web_server_base not available; SPA not served.");

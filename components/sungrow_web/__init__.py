@@ -67,6 +67,7 @@ CONF_SUNGROW_MQTT_ID = "sungrow_mqtt_id"
 CONF_ISOLARCLOUD_ID = "isolarcloud_id"
 CONF_OTA_ID = "ota_id"
 CONF_LOGIN = "login"
+CONF_READ_KEY_SHA256 = "read_key_sha256"
 LOGIN_YAML = "yaml"
 LOGIN_RUNTIME = "runtime"
 
@@ -90,9 +91,18 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_OTA_ID): cv.use_id(ESPHomeOTAComponent),
         # runtime: the digest login is the pair stored in NVS (changed on the Settings page,
         # POST /api/web_login); web_server.auth supplies the placeholders used until then.
+        # SHA-256 of the key for the read-only access (read_access.h). Without it there is none.
+        cv.Optional(CONF_READ_KEY_SHA256): lambda v: _sha256_hex(v),
         cv.Optional(CONF_LOGIN, default=LOGIN_YAML): cv.one_of(LOGIN_YAML, LOGIN_RUNTIME, lower=True),
     }
 ).extend(cv.COMPONENT_SCHEMA)
+
+
+def _sha256_hex(value):
+    value = cv.string_strict(value).lower()
+    if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise cv.Invalid("read_key_sha256 needs 64 hex digits")
+    return value
 
 
 def _validate(config):
@@ -132,9 +142,15 @@ FINAL_VALIDATE_SCHEMA = _validate
 
 
 async def to_code(config):
+    from esphome.components.esp32 import include_builtin_idf_component
+    include_builtin_idf_component('json')
     cg.add_define("USE_SUNGROW_WEB")
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
+
+    if CONF_READ_KEY_SHA256 in config:
+        digest = bytes.fromhex(config[CONF_READ_KEY_SHA256])
+        cg.add_define("SUNGROW_WEB_READ_KEY", cg.RawExpression(", ".join(str(b) for b in digest)))
 
     if config[CONF_LOGIN] == LOGIN_RUNTIME:
         from esphome.core import CORE

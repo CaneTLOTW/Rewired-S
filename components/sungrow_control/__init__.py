@@ -150,6 +150,8 @@ CONFIG_SCHEMA = cv.Schema(
         cv.GenerateID(): cv.declare_id(SungrowControl),
         cv.GenerateID(CONF_SUNGROW_MODBUS_ID): cv.use_id(SungrowModbus),
         cv.GenerateID(CONF_SUNGROW_DATAMODEL_ID): cv.use_id(SungrowDataModel),
+        cv.Optional("ha_commands", default=False): cv.boolean,
+        cv.Optional("ems_heartbeat", default=False): cv.boolean,
         cv.Optional(CONF_VERIFY, default=True): cv.boolean,
         # Keep the inverters' clocks set from this time source (not gated by writes_enabled).
         cv.Optional(CONF_CLOCK_SYNC_TIME_ID): cv.use_id(es_time.RealTimeClock),
@@ -180,6 +182,10 @@ CONFIG_SCHEMA = cv.Schema(
 
 
 async def to_code(config):
+    if config["ems_heartbeat"]:
+        cg.add_define("USE_SUNGROW_EMS_HEARTBEAT")
+    if config["ha_commands"]:
+        cg.add_define("USE_SUNGROW_HA_COMMANDS")
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
     hub = await cg.get_variable(config[CONF_SUNGROW_MODBUS_ID])

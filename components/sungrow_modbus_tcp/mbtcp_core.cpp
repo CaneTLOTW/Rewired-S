@@ -1,4 +1,5 @@
 #include "mbtcp_core.h"
+#include "../sungrow_datamodel/register_tables.h"
 
 #include <cmath>
 #include <cstring>
@@ -203,7 +204,7 @@ void encode_row(const RegisterRow &row, const Signal *sig, WordOrder wo, uint8_t
 
 AssembleStats assemble_registers(const RegisterTable &table, uint8_t fn, uint16_t start, uint16_t count,
                                  Backend &backend, uint8_t device, WordOrder wo, uint8_t *out,
-                                 const RegisterTable *fallback) {
+                                 const RegisterTable *fallback, bool hybrid_p3) {
   AssembleStats st;
   std::memset(out, 0, 2u * count);
   if (count == 0)
@@ -231,7 +232,16 @@ AssembleStats assemble_registers(const RegisterTable &table, uint8_t fn, uint16_
       continue;
     }
     st.resolved++;
-    const Signal *sig = backend.get_signal(device, r->sigid);
+    // Protocol 3 supplies these daily counters as 32-bit values in tenths of a kWh.
+    uint16_t id = r->sigid;
+    if (hybrid_p3 && fn == 4) {
+      switch (r->regaddr) {
+        case 13036: id = 0x2505; break;
+        case 13045: id = 0x2503; break;
+        case 13017: id = 0x2507; break;
+      }
+    }
+    const Signal *sig = backend.get_signal(device, id);
     if (sig == nullptr && fallback != nullptr) {
       // Poll-table row at the same address and fn with a different sigid (opt-in).
       for (uint16_t i = 0; i < fallback->count; i++) {
@@ -354,11 +364,178 @@ static Decision handle_write_(const Frame &f, const UnitTarget &tgt, Backend &ba
   return d;
 }
 
+// Live reads for the LAN clients, unit 1 only: single registers and whole blocks, as long as they
+// stay inside one of these areas (wire addresses). Everything here is a read; an area the inverter
+// does not serve completely comes back as its own exception. The RS485 queue handles one at a time.
+static bool ha_read_allowed(uint8_t fc, uint16_t wire, uint16_t count) {
+  struct Area {
+    uint8_t fc;
+    uint16_t first, last;
+  };
+  constexpr Area areas[] = {
+      {FC_READ_INPUT, 5740, 5745},      // meter: voltages and currents
+      {FC_READ_INPUT, 6226, 6237},      // monthly energy
+      {FC_READ_INPUT, 6257, 6278},      // yearly energy (32 bit)
+      {FC_READ_INPUT, 6595, 6606},      // monthly energy
+      {FC_READ_INPUT, 6615, 6634},      // yearly energy (32 bit)
+      {FC_READ_HOLDING, 12999, 13119},  // EMS, battery, export and backup settings
+      {FC_READ_HOLDING, 30229, 30230},  // MPP scan
+      {FC_READ_HOLDING, 31200, 31230},  // limits, state of the PV shutdown
+      {FC_READ_HOLDING, 32990, 33060},  // grid import limit, battery power limits
+      {FC_READ_HOLDING, 33148, 33149},  // battery start powers
+      {FC_READ_HOLDING, 33499, 33549},  // master / slave
+  };
+  constexpr uint16_t max_count = 64;
+  if (count == 0 || count > max_count)
+    return false;
+  for (const auto &a : areas)
+    if (fc == a.fc && wire >= a.first && static_cast<uint32_t>(wire) + count - 1 <= a.last)
+      return true;
+  return false;
+}
+
+// Protocol 3 supplies signed watts under different signal IDs from the hybrid TCP map.
+// Patch just the overlapping words, including when a client reads only the high word.
+static bool hybrid_power(const UnitTarget &tgt, Backend &backend, const Options &opt,
+                         uint16_t wire, uint16_t count, uint8_t *data, AssembleStats &stats) {
+  namespace dm = sungrow_datamodel;
+  const uint32_t end = uint32_t(wire) + count;
+  // EVCC sizes its PV charging from exactly this block. Power and flow are polled every second,
+  // the battery current (0x2512) every 5 s.
+  const uint32_t power_age = wire == 13000 && count == 47 ? 3000 : 15000;
+  auto fresh = [&](const Signal *s, uint8_t type, uint8_t bytes) {
+    return s && s->valid && s->kind == ValueKind::SCALAR && s->type == type && s->len == bytes &&
+           uint32_t(opt.now_ms - s->updated_ms) <= (s->sigid == 0x2512 ? 15000 : power_age) && s->bits() != sentinel_bits(type, bytes / 2);
+  };
+  struct Alias {
+    uint16_t address, original, source;
+    uint8_t words;
+  };
+  static constexpr Alias aliases[] = {
+      {5213, 0x2365, 0x252C, 2}, {13009, 0x2366, 0x2501, 2}, {13021, 0x252D, 0x252C, 1}};
+  for (const auto &a : aliases) {
+    if (end <= a.address || wire >= a.address + a.words)
+      continue;
+    if (wire > a.address)
+      ++stats.resolved;  // A read beginning in the middle of an S32 has no starting row.
+    const bool magnitude = a.words == 1;
+    const Signal *s = backend.get_signal(tgt.device, a.original);
+    const bool native = fresh(s, magnitude ? dm::TYPE_U16 : dm::TYPE_S32, 2 * a.words);
+    if (!native) {
+      s = backend.get_signal(tgt.device, a.source);
+      if (!fresh(s, dm::TYPE_S32, 4))
+        return false;
+    }
+    // 0x2501 scale 0.001 converts W to display kW. The store already contains raw W.
+    int64_t watts = dm::bits_to_int(s->bits(), s->type, s->len / 2);
+    if (watts == INT32_MIN)
+      return false;
+    if (magnitude) {
+      if (watts < -32767 || watts > 32767)
+        return false;
+      // EVCC reads signed 16-bit magnitude and derives direction from flow/current.
+      // Reject missing or contradictory direction during a transition in a combined read.
+      if (wire <= 13000) {
+        const Signal *flow = backend.get_signal(tgt.device, 0x2556);
+        const Signal *current = backend.get_signal(tgt.device, 0x2512);
+        if (!fresh(flow, dm::TYPE_U16, 2) || !fresh(current, dm::TYPE_S16, 2))
+          return false;
+        const bool charging = (flow->bits() & 2) || dm::bits_to_int(current->bits(), current->type, 1) < 0;
+        if (!native && watts != 0 && charging != (watts < 0))
+          return false;
+      }
+      if (watts < 0)
+        watts = -watts;
+    }
+    uint8_t encoded[4];
+    dm::disassemble(static_cast<uint32_t>(watts), a.words, opt.word_order, encoded);
+    for (uint16_t i = 0; i < a.words; ++i) {
+      const uint16_t reg = a.address + i;
+      if (reg >= wire && reg < end)
+        std::memcpy(data + 2 * (reg - wire), encoded + 2 * i, 2);
+    }
+  }
+  return true;
+}
+
+// Single SH20T / single SBH site. The inverter stores the two battery masks, the
+// battery stores the five BMS masks. Neither unit has both sets on Protocol 3.
+static bool site_fault_masks(Backend &backend, const Options &opt, uint16_t wire, uint16_t count, uint8_t *data) {
+  namespace dm = sungrow_datamodel;
+  for (uint16_t pos = 13065; pos <= 13077; pos += 2) {
+    if (pos >= uint32_t(wire) + count || pos + 2 <= wire)
+      continue;
+    const uint16_t id = 0x502A + (pos - 13065) / 2;
+    const Signal *s = backend.get_signal(pos < 13069 ? 0 : 1, id);
+    if (!s || !s->valid || s->kind != ValueKind::SCALAR || s->type != dm::TYPE_U32 ||
+        s->len != 4 || s->bits() == UINT32_MAX || uint32_t(opt.now_ms - s->updated_ms) > 90000)
+      return false;
+    uint8_t words[4];
+    dm::disassemble(s->bits(), 2, opt.word_order, words);
+    for (uint16_t i = 0; i < 2; ++i)
+      if (pos + i >= wire && pos + i < uint32_t(wire) + count)
+        std::memcpy(data + 2 * (pos + i - wire), words + 2 * i, 2);
+  }
+  return true;
+}
+
+// System state (0x2086) and power flow (0x2556) of the SH20T, wire 12999 and 13000.
+// EVCC confirms an EMS mode with exactly FC04 12999/2: both values must have been polled after
+// the last EMS write and be at most 2 s old. Every other read that touches them fails after 15 s
+// without a poll instead of repeating the last value.
+enum class EmsState : uint8_t { OK, WAIT, STALE };
+static EmsState ems_state(const UnitTarget &tgt, Backend &backend, const Options &opt, uint16_t wire,
+                          uint16_t count) {
+  namespace dm = sungrow_datamodel;
+  if (wire > 13000 || uint32_t(wire) + count <= 12999)
+    return EmsState::OK;
+  const bool confirm = wire == 12999 && count == 2;
+  uint32_t written = 0;
+  const bool check_write = confirm && backend.ems_write_ms(tgt, &written);
+  for (uint16_t reg = 12999; reg <= 13000; ++reg) {
+    if (reg < wire || reg >= uint32_t(wire) + count)
+      continue;
+    const Signal *s = backend.get_signal(tgt.device, reg == 12999 ? 0x2086 : 0x2556);
+    if (!s || !s->valid || s->kind != ValueKind::SCALAR || s->type != dm::TYPE_U16 || s->len != 2 ||
+        s->bits() == sentinel_bits(dm::TYPE_U16, 1))
+      return EmsState::STALE;
+    const uint32_t age = opt.now_ms - s->updated_ms;
+    if (age > (confirm ? 2000u : 15000u) || (check_write && age >= uint32_t(opt.now_ms - written)))
+      return confirm ? EmsState::WAIT : EmsState::STALE;
+  }
+  return EmsState::OK;
+}
+
 Decision handle_frame(const Frame &f, Backend &backend, const Options &opt, uint8_t *out, size_t *out_len) {
   *out_len = 0;
   const ReqHeader &h = f.hdr;
 
-  // Unit first, as stock (the unit is looked up before the function is dispatched).
+  uint16_t wire = 0, count = 0;
+  // Cached aliases may use a virtual unit. Never forward a partial hit to a physical device.
+  // Writes always go through stock unit resolution and the existing permission checks.
+  if (h.fc == FC_READ_INPUT || h.fc == FC_READ_HOLDING) {
+    if (f.pdu_len != 5)
+      return reply_exception(h, EX_ILLEGAL_VALUE, out, out_len);
+    wire = be16(f.pdu + 1);
+    count = be16(f.pdu + 3);
+    if (count == 0 || count > MAX_READ_REGS || uint32_t(wire) + count > 0x10000u)
+      return reply_exception(h, EX_ILLEGAL_ADDRESS, out, out_len);
+    uint16_t words[MAX_READ_REGS];
+    const int mapped = backend.alias_read(h.unit, h.fc, wire, count, words);
+    if (mapped != 0) {
+      if (mapped != 1)
+        return reply_exception(h, EX_DEVICE_FAILURE, out, out_len);
+      uint8_t bytes[2 * MAX_READ_REGS];
+      for (uint16_t i = 0; i < count; ++i)
+        put16(bytes + 2 * i, words[i]);
+      Decision d;
+      d.kind = Decision::REPLY;
+      *out_len = build_read_reply(h, bytes, count, out);
+      return d;
+    }
+  }
+
+  // Resolve physical units as stock.
   UnitTarget tgt;
   Backend::Resolve rs = backend.resolve_unit(h.unit, &tgt);
   if (rs != Backend::Resolve::OK) {
@@ -394,13 +571,6 @@ Decision handle_frame(const Frame &f, Backend &backend, const Options &opt, uint
       return reply_exception(h, EX_ILLEGAL_FUNCTION, out, out_len);
   }
 
-  if (f.pdu_len < 5)
-    return reply_exception(h, EX_ILLEGAL_VALUE, out, out_len);
-  const uint16_t wire = be16(f.pdu + 1);
-  const uint16_t count = be16(f.pdu + 3);
-  // Stock: count > 125 -> exception 2 (not 3). count 0 is rejected with 2 as well.
-  if (count == 0 || count > MAX_READ_REGS || static_cast<uint32_t>(wire) + count > 0x10000u)
-    return reply_exception(h, EX_ILLEGAL_ADDRESS, out, out_len);
   // Wire address 0 maps to table address 1 (stock `addr = wire + 1`); wire 0xFFFF is out of map.
   if (wire == 0xFFFF)
     return reply_exception(h, EX_ILLEGAL_ADDRESS, out, out_len);
@@ -408,9 +578,54 @@ Decision handle_frame(const Frame &f, Backend &backend, const Options &opt, uint
 
   uint8_t data[2 * MAX_READ_REGS];
   AssembleStats st = assemble_registers(*tgt.table, h.fc, start, count, backend, tgt.device, opt.word_order, data,
-                                        opt.poll_fallback ? tgt.poll_table : nullptr);
+                                        opt.poll_fallback ? tgt.poll_table : nullptr,
+                                        tgt.table == sungrow_datamodel::tcpslave_table_for_dev_type(35) &&
+                                            tgt.poll_table == sungrow_datamodel::inverter_table_for_protocol(3));
+  if (h.fc == FC_READ_INPUT && h.unit == 1 && tgt.rtu_address == 1 &&
+      tgt.table == sungrow_datamodel::tcpslave_table_for_dev_type(35) &&
+      tgt.poll_table == sungrow_datamodel::inverter_table_for_protocol(3)) {
+    const EmsState es = ems_state(tgt, backend, opt, wire, count);
+    if (es == EmsState::WAIT) {
+      Decision d;
+      d.kind = Decision::WAIT;
+      return d;
+    }
+    if (es == EmsState::STALE || !hybrid_power(tgt, backend, opt, wire, count, data, st))
+      return reply_exception(h, EX_DEVICE_FAILURE, out, out_len);
+  }
 
-  if (h.fc == FC_READ_HOLDING && opt.passthrough && tgt.rtu_address != 0) {
+  if (opt.ha_read_fallback && f.pdu_len == 5 && h.fc == FC_READ_INPUT &&
+      wire <= 13078 && uint32_t(wire) + count > 13055 && (h.unit == 1 || h.unit == 2)) {
+    UnitTarget inv, bat;
+    const bool hybrid = backend.resolve_unit(1, &inv) == Backend::Resolve::OK && inv.device == 0 &&
+        inv.rtu_address == 1 && inv.table == sungrow_datamodel::tcpslave_table_for_dev_type(35) &&
+        inv.poll_table == sungrow_datamodel::inverter_table_for_protocol(3);
+    if (hybrid && h.unit == 1) {
+      for (uint16_t pos : {13055, 13059, 13063}) {
+        if (pos >= uint32_t(wire) + count || pos + 2 <= wire)
+          continue;
+        // Only these exact input-register pairs may reach the inverter. No block
+        // forwarding, fake zero masks or substitution of a different fault class.
+        if (wire != pos || count != 2)
+          return reply_exception(h, EX_DEVICE_FAILURE, out, out_len);
+        Decision d;
+        d.kind = Decision::PASSTHROUGH;
+        d.rtu_address = 1;
+        d.fn = FC_READ_INPUT;
+        d.start = start;
+        d.count = 2;
+        return d;
+      }
+    }
+    if (hybrid && backend.resolve_unit(2, &bat) == Backend::Resolve::OK && bat.device == 1 &&
+        bat.rtu_address == 200 && bat.table == sungrow_datamodel::tcpslave_table_for_dev_type(44) &&
+        !site_fault_masks(backend, opt, wire, count, data))
+      return reply_exception(h, EX_DEVICE_FAILURE, out, out_len);
+  }
+
+  const bool ha_read = opt.ha_read_fallback && f.pdu_len == 5 && h.unit == 1 && tgt.rtu_address == 1 &&
+                       ha_read_allowed(h.fc, wire, count);
+  if (ha_read || (h.fc == FC_READ_HOLDING && opt.passthrough && tgt.rtu_address != 0)) {
     // Stock: any unresolved register -> live read of the whole range. A resolved row whose
     // signal we never stored (our poll plan may not cover it) is treated as unresolved too, so
     // the client gets real device data instead of a sentinel.

@@ -1,4 +1,5 @@
 #include "spa_handler.h"
+#include "../sungrow_modbus/profiles.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,16 +10,28 @@
 #include <string>
 #include <vector>
 
+#include "esphome/core/defines.h"  // ESPHOME_PROJECT_VERSION
 #include "esphome/core/hal.h"  // millis()
 #include "esphome/core/log.h"
 
 #include <esp_http_server.h>
 #include <esp_random.h>
 
+#ifdef SUNGROW_WEB_READ_KEY
+#include <lwip/sockets.h>
+#include <mbedtls/sha256.h>
+#endif
+
 #include "../sungrow_datamodel/signal_store.h"
+#include "../sungrow_modbus/bus_trace.h"
 #include "../sungrow_modbus/master.h"
 #include "../sungrow_modbus/poll_plan.h"
+#include "read_access.h"
 #include "sungrow_web.h"
+#if __has_include("../sungrow_modbus_tcp/tcp_diagnostic_history.h")
+#include "../sungrow_modbus_tcp/tcp_diagnostic_history.h"
+#define SUNGROW_WEB_HAVE_TCP_HISTORY
+#endif
 #if defined(USE_WINET_S) || defined(USE_WINET_S2)
 #include "../sungrow_board/sungrow_board.h"
 #define SUNGROW_WEB_HAVE_BOARD
@@ -446,9 +459,24 @@ static std::string build_signals(SignalStore *store, ModbusMaster *master, int d
   std::vector<uint16_t> tier_sigs;
   if (f.tier >= 0)
     tier_sigs = tier_sigids(device_table(master, device), static_cast<sungrow_modbus::PollTier>(f.tier));
+  // Overlays are restricted to the display path. Never mutate the shared
+  // store used for inverter controls, stock MQTT, cloud and safety logic.
+  std::vector<std::pair<uint16_t, const ::p997::Row *>> overlays;
+  if (master != nullptr) {
+    for (const auto &d : master->devices()) {
+      if (d.config().index != device || d.abandoned()) continue;
+      for (const auto &row : ::p997::active_rows()) {
+        if (row.unit != d.config().address || row.id.compare(0, 4, "std_") != 0) continue;
+        const auto id = std::strtoul(row.id.c_str() + row.id.rfind('_') + 1, nullptr, 10);
+        overlays.emplace_back(static_cast<uint16_t>(id), &row);
+      }
+    }
+  }
   const auto passes = [&](const Signal &s) {
     if (s.device != device || !s.valid)
       return false;
+    for (auto &entry : overlays)
+      if (entry.first == s.sigid) return false;
     if (!f.keys.empty() && !std::binary_search(f.keys.begin(), f.keys.end(), s.sigid))
       return false;
     if (f.tier >= 0 && s.sigid < SignalFilter::SYNTHETIC_FIRST &&
@@ -495,6 +523,24 @@ static std::string build_signals(SignalStore *store, ModbusMaster *master, int d
       j += tail;
     });
   }
+  for (const auto &entry : overlays) {
+    const auto sig = entry.first;
+    if (!f.keys.empty() && !std::binary_search(f.keys.begin(), f.keys.end(), sig)) continue;
+    if (f.tier >= 0 && !std::binary_search(tier_sigs.begin(), tier_sigs.end(), sig)) continue;
+    const auto &row = *entry.second;
+    const bool valid = row.enabled && row.valid;
+    if (j.back() != '[') j += ',';
+    char key[16];
+    std::snprintf(key, sizeof(key), "0x%04X", sig);
+    j += "{\"key\":\"";
+    j += key;
+    j += "\",\"profile_name\":\"";
+    json_escape_into(j, row.name.c_str());
+    j += "\",\"value\":";
+    j += valid ? fmt_num(row.value) : "null";
+    j += valid ? ",\"valid\":true" : ",\"valid\":false";
+    j += ",\"updated_ms\":" + std::to_string(row.received) + "}";
+  }
   j += "]}";
   return j;
 }
@@ -504,6 +550,11 @@ static std::string build_signals(SignalStore *store, ModbusMaster *master, int d
 // STRICT exact-path whitelist. Anything not listed returns false and falls through to web_server
 // (so /events, the hashed web_server chunks /0.js /0.css, and /<domain>/<id> work unchanged).
 static bool is_our_get_path(const char *url) {
+#ifdef USE_WEBSERVER_AUTH
+  if (std::strcmp(url, "/api/tcp_history") == 0 || std::strcmp(url, "/api/profiles") == 0 ||
+      std::strcmp(url, "/api/bus_trace") == 0)
+    return true;  // registered only behind web_server_base's auth middleware
+#endif
   return std::strcmp(url, "/") == 0 || std::strcmp(url, "/index.html") == 0 ||
          std::strcmp(url, APP_JS_PATH) == 0 || std::strcmp(url, APP_CSS_PATH) == 0 ||
          std::strcmp(url, "/api/devices") == 0 || std::strcmp(url, "/api/signals") == 0 ||
@@ -517,6 +568,10 @@ static bool is_our_get_path(const char *url) {
 
 // POST endpoints (inverter writes). Added to the whitelist; still behind digest auth.
 static bool is_our_post_path(const char *url) {
+#ifdef USE_WEBSERVER_AUTH
+  if (std::strcmp(url, "/api/profiles") == 0) return true;
+  if (std::strcmp(url, "/api/bus_trace") == 0) return true;
+#endif
   return std::strcmp(url, "/api/write") == 0 || std::strcmp(url, "/api/confirm") == 0 ||
          std::strcmp(url, "/api/setup_write") == 0 || std::strcmp(url, "/api/grid_read_start") == 0 ||
          std::strcmp(url, "/api/setup_apply") == 0 || std::strcmp(url, "/api/setup_start") == 0 ||
@@ -616,6 +671,95 @@ static uint32_t parse_token(const std::string &s) {
   char *end = nullptr;
   return s.empty() ? 0u : static_cast<uint32_t>(std::strtoul(s.c_str(), &end, 16));
 }
+
+// ---- interface log (bus_trace.h) ----------------------------------------------------------------
+using sungrow_modbus::BusTrace;
+using sungrow_modbus::bus_trace;
+
+// Null when it runs (again), else the reason.
+static const char *start_bus_trace() {
+  if (bus_trace.active())
+    return nullptr;
+  RAMAllocator<BusTrace::Record> ram(RAMAllocator<BusTrace::Record>::ALLOC_EXTERNAL);
+  BusTrace::Record *ring = ram.allocate(BusTrace::RECORDS);
+  if (ring == nullptr)
+    return "not enough memory";
+  if (!bus_trace.start(ring, millis())) {
+    ram.deallocate(ring, BusTrace::RECORDS);
+    return bus_trace.active() ? nullptr : "still stopping, try again";
+  }
+  return nullptr;
+}
+
+static void send_bus_trace(AsyncWebServerRequest *request) {
+  const std::string from = request->arg("from");
+  send_json(request, bus_trace.json(static_cast<uint32_t>(std::strtoul(from.c_str(), nullptr, 10)), millis()));
+}
+
+// POST /api/bus_trace?run=1|0
+static void handle_bus_trace_post(AsyncWebServerRequest *request) {
+  const std::string run = request->arg("run");
+  if (run == "0")
+    bus_trace.stop();
+  const char *error = run == "0" ? nullptr : run == "1" ? start_bus_trace() : "need run=0 or run=1";
+  send_write_result(request, error == nullptr, error == nullptr ? "OK" : "UNAVAILABLE", error == nullptr ? "" : error);
+}
+
+#ifdef SUNGROW_WEB_READ_KEY
+static bool from_home(AsyncWebServerRequest *request) {
+  sockaddr_storage peer{};
+  socklen_t len = sizeof(peer);
+  if (lwip_getpeername(httpd_req_to_sockfd(*request), reinterpret_cast<sockaddr *>(&peer), &len) != 0)
+    return false;
+  if (peer.ss_family == AF_INET)
+    return home_address(ntohl(reinterpret_cast<const sockaddr_in *>(&peer)->sin_addr.s_addr));
+#if LWIP_IPV6
+  if (peer.ss_family == AF_INET6) {
+    const auto *b = reinterpret_cast<const uint8_t *>(&reinterpret_cast<const sockaddr_in6 *>(&peer)->sin6_addr);
+    for (int i = 0; i < 12; i++)
+      if (b[i] != (i < 10 ? 0 : 0xFF))
+        return false;  // only IPv4 written as IPv6
+    return home_address(static_cast<uint32_t>(b[12]) << 24 | b[13] << 16 | b[14] << 8 | b[15]);
+  }
+#endif
+  return false;
+}
+
+bool ReadHandler::canHandle(AsyncWebServerRequest *request) const {
+  if (request->method() != HTTP_GET)
+    return false;
+  char buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  const StringRef url = request->url_to(buf);
+  return url == "/read/interface" || url == "/read/modbus";
+}
+
+void ReadHandler::handleRequest(AsyncWebServerRequest *request) {
+  static const uint8_t KEY[32] = {SUNGROW_WEB_READ_KEY};
+  // The same answer for off, foreign network and wrong key.
+  const auto key = request->get_header("X-Read-Key");
+  uint8_t digest[32];
+  if (!read_access || !from_home(request) || !key.has_value() || key->size() != 64 ||
+      mbedtls_sha256(reinterpret_cast<const uint8_t *>(key->data()), key->size(), digest, 0) != 0 ||
+      !same_digest(digest, KEY, sizeof(KEY))) {
+    send_plain(request, 404, "not found\n");
+    return;
+  }
+  char buf[AsyncWebServerRequest::URL_BUF_SIZE];
+  if (request->url_to(buf) == "/read/interface") {
+    const char *error = request->arg("start") == "1" ? start_bus_trace() : nullptr;
+    if (error != nullptr)
+      send_plain(request, 503, error);
+    else
+      send_bus_trace(request);
+    return;
+  }
+#ifdef SUNGROW_WEB_HAVE_TCP_HISTORY
+  send_json(request, sungrow_modbus_tcp::diagnostic_history.json());
+#else
+  send_plain(request, 404, "not found\n");
+#endif
+}
+#endif  // SUNGROW_WEB_READ_KEY
 
 void SpaHandler::handle_confirm_(AsyncWebServerRequest *request) {
   long device = 0, address = 0;
@@ -1477,9 +1621,15 @@ void SpaHandler::handle_boot_slot_get_(AsyncWebServerRequest *request) {
   sungrow_board::SungrowBoard *b = sungrow_board::global_board;
   if (b != nullptr) {
     const std::string fallback = b->network_fallback_status();
-    send_json(request, sungrow_board::boot_slots_json(sungrow_board::read_running_slot(),
-                                                      sungrow_board::read_other_slot(), b->boot_switch_armed(),
-                                                      fallback.c_str()));
+    std::string j = sungrow_board::boot_slots_json(sungrow_board::read_running_slot(),
+                                                   sungrow_board::read_other_slot(), b->boot_switch_armed(),
+                                                   fallback.c_str());
+#ifdef ESPHOME_PROJECT_VERSION
+    // The slot descriptor only names the ESPHome release.
+    if (!j.empty() && j[0] == '{')
+      j.insert(1, "\"app_version\":\"" ESPHOME_PROJECT_VERSION "\",");
+#endif
+    send_json(request, j);
     return;
   }
 #endif
@@ -1507,6 +1657,7 @@ void SpaHandler::handle_boot_slot_post_(AsyncWebServerRequest *request) {
   send_write_result(request, false, "UNAVAILABLE", "no board component");
 }
 
+
 void SpaHandler::handleRequest(AsyncWebServerRequest *request) {
   char buf[AsyncWebServerRequest::URL_BUF_SIZE];
   std::string url = request->url_to(buf).c_str();
@@ -1529,6 +1680,7 @@ void SpaHandler::handleRequest(AsyncWebServerRequest *request) {
       return;
     }
   }
+
 
   if (request->method() != HTTP_POST && url == "/api/capture_file") {
     this->handle_capture_file_(request);
@@ -1558,9 +1710,35 @@ void SpaHandler::handleRequest(AsyncWebServerRequest *request) {
 }
 
 void SpaHandler::dispatch_api_(AsyncWebServerRequest *request, const std::string &url, const std::string &body) {
+#ifdef USE_WEBSERVER_AUTH
+  if (url == "/api/profiles") {
+    if (request->method() == HTTP_POST) {
+      if (!this->consume_confirm(0, 65520, parse_token(request->arg("confirm")), millis()))
+        send_json(request, R"({"ok":false,"message":"Bestätigung abgelaufen"})");
+      else
+        send_json(request, ::p997::update(body));
+    } else if (request->arg("catalog") == "1") {
+      send_json(request, ::p997::catalog());
+    } else if (request->arg("history") == "1") {
+      send_json(request, ::p997::history());
+    } else if (!request->arg("version").empty()) {
+      const auto text = request->arg("version");
+      const auto n = std::strtoul(text.c_str(), nullptr, 10);
+      if (text != std::to_string(n) || n > UINT32_MAX)
+        send_json(request, R"({"ok":false,"message":"Version ungültig"})");
+      else
+        send_json(request, ::p997::version(n));
+    } else {
+      send_json(request, ::p997::snapshot());
+    }
+    return;
+  }
+#endif
   if (request->method() == HTTP_POST) {
     if (url == "/api/write")
       this->handle_write_(request);
+    else if (url == "/api/bus_trace")
+      handle_bus_trace_post(request);
     else if (url == "/api/confirm")
       this->handle_confirm_(request);
     else if (url == "/api/setup_write")
@@ -1587,6 +1765,18 @@ void SpaHandler::dispatch_api_(AsyncWebServerRequest *request, const std::string
       this->handle_boot_slot_post_(request);
     else
       send_plain(request, 404, "not found\n");
+    return;
+  }
+  if (url == "/api/tcp_history") {
+#if defined(USE_WEBSERVER_AUTH) && defined(SUNGROW_WEB_HAVE_TCP_HISTORY)
+    send_json(request, sungrow_modbus_tcp::diagnostic_history.json());
+#else
+    send_json(request, "{\"capacity\":0,\"overwritten\":0,\"events\":[]}");
+#endif
+    return;
+  }
+  if (url == "/api/bus_trace") {
+    send_bus_trace(request);
     return;
   }
   if (url == "/api/devices") {

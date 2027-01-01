@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "bus_trace.h"
 #include "../test_harness.h"
 #include "discovery.h"
 #include "master.h"
@@ -629,7 +630,7 @@ TEST(poll_plan_tiers) {
       slow.push_back({p.req.start, p.req.count});
   }
   using RS = std::pair<uint16_t, uint16_t>;
-  const std::vector<RS> want_fast = {RS(5214, 39), RS(5601, 8)};
+  const std::vector<RS> want_fast = {RS(5214, 39), RS(5601, 8), RS(6099, 1)};
   CHECK(fast == want_fast);
   // MPPT 1..4 is its own 5 s read; the battery block 5630..5634 is inside a 5 s read; the
   // string / MPPT 5..20 blocks around it are 30 s reads.
@@ -647,6 +648,47 @@ TEST(poll_plan_tiers) {
   // SBR stack: V/I/T/SOC/SOH + operation status fast.
   auto pb = build_poll_plan(*dm::find_table("battery"));
   CHECK(pb.size() >= 1 && pb[0].tier == PollTier::FAST && pb[0].req.start == 10740 && pb[0].req.count == 6);
+}
+
+TEST(battery_bms_fault_poll_cadence) {
+  constexpr uint16_t first = 10811;
+  constexpr uint16_t count = 10;
+  const auto *table = dm::find_table("battery");
+  size_t covering = 0;
+  for (const auto &read : build_poll_plan(*table)) {
+    if (read.req.fn != FN_READ_INPUT || read.req.start >= first + count ||
+        read.req.start + read.req.count <= first)
+      continue;
+    ++covering;
+    CHECK_EQ(read.tier, PollTier::SLOW);
+    CHECK_EQ(read.req.start, first);
+    CHECK_EQ(read.req.count, count);
+  }
+  CHECK_EQ(covering, 1u);
+
+  Rig r;
+  FakeSlave sbh;
+  sbh.addr = 200;
+  r.bus.slaves = {&sbh};  // Returns an unchanged zero for every BMS register.
+  DeviceConfig device;
+  device.index = 1;
+  device.address = sbh.addr;
+  device.table = table;
+  r.m.add_device(device);
+  r.run(100000);
+  dm::ReadRequest masks{};
+  masks.start = first;
+  masks.count = count;
+  masks.fn = FN_READ_INPUT;
+  const auto times = send_times(r.bus, masks);
+  CHECK(times.size() >= 3);
+  for (size_t i = 1; i < times.size(); ++i)
+    CHECK(times[i] - times[i - 1] < 90000u);
+  for (uint16_t id : {0x502C, 0x502D, 0x502E, 0x502F, 0x5030}) {
+    const auto *signal = r.store.get(1, id);
+    CHECK(signal && signal->valid && signal->bits() == 0 &&
+          !times.empty() && signal->updated_ms >= times.back());
+  }
 }
 
 /// Fake SH10RS-style inverter on the protocol-3 table: answers everything (unset = 0).
@@ -1864,6 +1906,33 @@ struct WriteRig : Rig {
   }
 };
 
+TEST(ems_write_time) {
+  WriteRig r;
+  uint32_t at = 0;
+  uint16_t v[2] = {20, 0};
+  WriteResult res;
+  auto cb = [&](const WriteResult &x) { res = x; };
+  CHECK(!r.m.ems_write_ms(1, &at));
+  CHECK(r.m.submit_write(1, 13080, v, 1, {}, cb) == WriteStatus::QUEUED);  // heartbeat: no mode change
+  CHECK(r.m.submit_write(1, 13048, v, 2, {}, cb) == WriteStatus::QUEUED);
+  CHECK(r.m.submit_write(1, 13053, v, 1, {}, cb) == WriteStatus::QUEUED);
+  r.run(1500);
+  CHECK(!r.m.ems_write_ms(1, &at));
+  const uint32_t t0 = g_now;
+  CHECK(r.m.submit_write(1, 13051, v, 2, {}, cb) == WriteStatus::QUEUED);
+  r.run(500);
+  CHECK(r.m.ems_write_ms(1, &at));
+  CHECK(at > t0 && at <= g_now);
+  CHECK(!r.m.ems_write_ms(2, &at));
+  // A write without an answer may have been applied: it counts as well.
+  const uint32_t t1 = g_now;
+  r.inv.mute = true;
+  CHECK(r.m.submit_write(1, 13050, v, 1, {}, cb) == WriteStatus::QUEUED);
+  r.run(3000);
+  CHECK(res.status == WriteStatus::TIMEOUT);
+  CHECK(r.m.ems_write_ms(1, &at) && at >= t1 + 2000);
+}
+
 TEST(write_offline_and_invalid_rejected) {
   Rig r;
   FakeSlave inv;
@@ -2204,6 +2273,194 @@ TEST(master_wants_fast_loop) {
     w.run(5);
   CHECK(w.m.read_registers(1, 3, 40000, 1, nullptr));
   CHECK(w.m.wants_fast_loop());
+}
+
+TEST(sbh_probe_after_active_poll_and_preserves_wire_address) {
+  Rig r;
+  FakeSlave meter, battery;
+  battery.addr = 200;
+  battery.set(4, 0, 0x1234);  // FakeBus stores wire 65535 + 1 in a uint16_t.
+  r.bus.slaves = {&meter, &battery};
+  DeviceConfig device;
+  device.table = dm::find_table("other_dev18_st6200");
+  r.m.add_device(device);
+  r.run(5);
+  CHECK_EQ(r.bus.writes.size(), 1u);
+  CHECK(!r.bus.rx.empty());  // The poll is already consuming the shared transport.
+
+  int results = 0;
+  auto callback = [&](const SbhProbeResult &result) {
+    ++results;
+    CHECK_EQ(result.status, SbhProbeStatus::OK);
+    CHECK_EQ(result.fn, 4);
+    CHECK_EQ(result.wire_start, 65535);
+    CHECK_EQ(result.count, 1);
+    CHECK_EQ(result.exception, 0);
+    CHECK_EQ(result.frame_size, 7u);
+    CHECK(result.frame != nullptr && crc_ok(result.frame, result.frame_size) &&
+          result.frame[3] == 0x12 && result.frame[4] == 0x34);
+  };
+  CHECK_EQ(r.m.submit_sbh_probe(6, 19938, 1, callback), SbhProbeSubmit::INVALID);
+  CHECK_EQ(r.m.submit_sbh_probe(4, 65535, 2, callback), SbhProbeSubmit::INVALID);
+  CHECK_EQ(r.m.submit_sbh_probe(4, 0, 121, callback), SbhProbeSubmit::INVALID);
+  CHECK_EQ(r.m.submit_sbh_probe(3, 19937, 1, callback), SbhProbeSubmit::INVALID);
+  CHECK_EQ(r.m.submit_sbh_probe(3, 19943, 2, callback), SbhProbeSubmit::INVALID);
+  CHECK_EQ(r.m.submit_sbh_probe(4, 65535, 1, callback), SbhProbeSubmit::QUEUED);
+  CHECK_EQ(r.m.submit_sbh_probe(4, 0, 1, callback), SbhProbeSubmit::BUSY);
+  CHECK_EQ(r.bus.writes.size(), 1u);
+  r.run(1000);
+  CHECK_EQ(results, 1);
+  CHECK(r.m.devices()[0].online());
+  CHECK_EQ(r.m.devices()[0].stats().timeouts, 0u);
+  unsigned probe_frames = 0;
+  for (const auto &frame : r.bus.writes) {
+    if (frame[0] != 200)
+      continue;
+    ++probe_frames;
+    CHECK(frame.size() == 8 && frame[1] == 4 && frame[2] == 0xFF && frame[3] == 0xFF &&
+          frame[4] == 0 && frame[5] == 1 && crc_ok(frame.data(), frame.size()));
+  }
+  CHECK_EQ(probe_frames, 1u);
+  CHECK_EQ(r.m.submit_sbh_probe(4, 10756, 1, callback), SbhProbeSubmit::COOLDOWN);
+  r.run(2100);
+  battery.set(4, 10757, 32306);
+  auto second = [&](const SbhProbeResult &result) {
+    ++results;
+    CHECK_EQ(result.status, SbhProbeStatus::OK);
+    CHECK_EQ(result.wire_start, 10756);
+    CHECK(result.frame != nullptr && result.frame_size == 7 && crc_ok(result.frame, result.frame_size));
+  };
+  CHECK_EQ(r.m.submit_sbh_probe(4, 10756, 1, second), SbhProbeSubmit::QUEUED);
+  CHECK_EQ(r.m.submit_sbh_probe(4, 10758, 1, callback), SbhProbeSubmit::BUSY);
+  r.run(1000);
+  CHECK_EQ(results, 2);
+  CHECK_EQ(r.m.devices()[0].stats().timeouts, 0u);
+}
+
+TEST(sbh_probe_reports_exception_and_never_retries_failures) {
+  for (const auto expected : {SbhProbeStatus::EXCEPTION, SbhProbeStatus::CRC_ERROR, SbhProbeStatus::TIMEOUT}) {
+    Rig r;
+    MasterTiming timing;
+    timing.retries = 3;
+    timing.response_timeout_ms = 25;
+    timing.tunnel_timeout_ms = 25;
+    timing.poll_timeout_margin_ms = 25;
+    r.m.set_timing(timing);
+    FakeSlave battery;
+    battery.addr = 200;
+    battery.mute = expected == SbhProbeStatus::TIMEOUT;
+    battery.corrupt_next = expected == SbhProbeStatus::CRC_ERROR ? 1 : 0;
+    if (expected == SbhProbeStatus::EXCEPTION)
+      battery.exception_ranges = {{19944, 19945}};
+    r.bus.slaves = {&battery};
+
+    int results = 0;
+    auto callback = [&](const SbhProbeResult &result) {
+      ++results;
+      CHECK_EQ(result.status, expected);
+      CHECK_EQ(result.fn, 3);
+      CHECK_EQ(result.wire_start, 19943);
+      if (expected == SbhProbeStatus::EXCEPTION) {
+        CHECK_EQ(result.exception, 2);
+        CHECK_EQ(result.frame_size, 5u);
+        CHECK(result.frame != nullptr && result.frame[1] == 0x83 && crc_ok(result.frame, result.frame_size));
+      } else {
+        CHECK(result.frame == nullptr && result.frame_size == 0 && result.exception == 0);
+      }
+    };
+    CHECK_EQ(r.m.submit_sbh_probe(3, 19943, 1, callback), SbhProbeSubmit::QUEUED);
+    r.run(800);
+    CHECK_EQ(results, 1);
+    CHECK_EQ(r.bus.writes.size(), 1u);
+    CHECK_EQ(r.m.submit_sbh_probe(3, 19943, 1, callback), SbhProbeSubmit::COOLDOWN);
+    r.run(2100);
+    CHECK_EQ(r.bus.writes.size(), 1u);  // no automatic retry
+    CHECK_EQ(r.m.submit_sbh_probe(4, 10700, 8, callback), SbhProbeSubmit::QUEUED);
+  }
+}
+
+TEST(sbh_probe_waits_for_exclusive_owner) {
+  Rig r;
+  FakeSlave battery;
+  battery.addr = 200;
+  r.bus.slaves = {&battery};
+  unsigned owner_results = 0, probe_results = 0;
+  auto callback = [&](const SbhProbeResult &result) {
+    CHECK_EQ(result.status, SbhProbeStatus::OK);
+    ++probe_results;
+  };
+
+  CHECK(r.m.acquire_exclusive(1000));
+  CHECK_EQ(r.m.submit_sbh_probe(4, 0, 1, callback), SbhProbeSubmit::BUSY);
+  r.m.release_exclusive();
+  CHECK_EQ(r.m.submit_sbh_probe(4, 0, 1, callback), SbhProbeSubmit::QUEUED);
+  r.run(5);  // The diagnostic is selected, but the inter-frame gap prevents sending it.
+  CHECK(r.bus.writes.empty());
+  CHECK(r.m.acquire_exclusive(1000));
+  CHECK(r.m.read_registers(200, 4, 5, 1, [&](bool ok, auto...) {
+    CHECK(ok);
+    ++owner_results;
+  }));
+  r.run(100);
+  CHECK_EQ(owner_results, 1u);
+  CHECK_EQ(probe_results, 0u);
+  CHECK_EQ(r.bus.writes.size(), 1u);
+  r.m.release_exclusive();
+  r.run(100);
+  CHECK_EQ(probe_results, 1u);
+  CHECK_EQ(r.bus.writes.size(), 2u);
+}
+
+TEST(bus_trace_listener) {
+  using T = BusTrace;
+  std::vector<T::Record> ring(T::RECORDS);
+  T t;
+  const uint8_t q[] = {1, 4, 0x13, 0x87, 0, 1};
+  t.add(T::SENT, q, sizeof(q), 5);  // off: nothing kept
+  CHECK(!t.active() && t.release() == nullptr);
+  CHECK(t.start(ring.data(), 1000));
+  CHECK(!t.start(ring.data(), 1000));
+  t.add(T::SENT, q, sizeof(q), 1000);
+  t.add(T::RECEIVED, q, 3, 1010);
+  t.add(T::RECEIVED, q + 3, 3, 1020);  // same reply in two pieces
+  CHECK(t.json(0, 1021).find("[2,") == std::string::npos);  // may still grow
+  CHECK(t.json(0, 1100) ==
+        "{\"on\":true,\"run\":1,\"now\":1100,\"first\":1,\"next\":3,\"more\":false,\"log\":[[1,1000,0,\"010413870001\"],"
+        "[2,1010,1,\"010413870001\"]]}");
+  t.add(T::RECEIVED, q, 1, 1030);  // handed out: a new entry, not a longer one
+  t.add(T::UNASKED, q, 2, 1031);
+  CHECK(t.json(3, 1200).find("[3,1030,1,\"01\"],[4,1031,2,\"0104\"]") != std::string::npos);
+  // The ring overwrites the oldest, and one answer stays small.
+  std::vector<uint8_t> big(256, 0xAB);
+  for (int i = 0; i < 2000; i++)
+    t.add(T::SENT, big.data(), big.size(), 2000 + i);
+  uint32_t from = 0, got = 0;
+  for (int i = 0; i < 100; i++) {
+    const std::string part = t.json(from, 5000);
+    CHECK(part.size() < T::MAX_JSON + 200);
+    for (size_t p = 0; (p = part.find(",0,\"", p)) != std::string::npos; p++)
+      got++;
+    from = static_cast<uint32_t>(std::strtoul(part.c_str() + part.find("\"next\":") + 7, nullptr, 10));
+    if (part.find("\"more\":true") == std::string::npos)
+      break;
+  }
+  CHECK_EQ(got, 512u);
+  CHECK_EQ(from, 2005u);
+  // Longer than one entry: split, nothing lost.
+  std::vector<uint8_t> huge(600, 1);
+  t.add(T::UNASKED, huge.data(), huge.size(), 6000);
+  CHECK(t.json(from, 7000).find("\"next\":2008") != std::string::npos);
+  // Ends when nobody fetches, also with a fetch newer than the caller's clock.
+  CHECK(!t.idle(6999) && !t.idle(36999) && t.idle(37000));
+  CHECK(t.release() == nullptr);
+  t.stop();
+  t.add(T::SENT, q, sizeof(q), 8000);
+  CHECK(t.release() == ring.data());
+  CHECK(t.release() == nullptr);
+  CHECK(t.json(0, 9000).find("\"on\":false") != std::string::npos);
+  CHECK(t.start(ring.data(), 9000));
+  CHECK(t.json(0, 9001).find("\"log\":[]") != std::string::npos);
+  CHECK(t.json(0, 9002).find("\"run\":2") != std::string::npos);
 }
 
 int main() { return th::run_all(); }

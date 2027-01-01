@@ -2,6 +2,7 @@
 
 #include "../sungrow_datamodel/derived.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -27,8 +28,9 @@ static inline bool due(uint32_t now, uint32_t t) { return static_cast<int32_t>(n
 static inline bool before(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b) < 0; }
 
 static const char *kind_name(int k) {
-  static const char *const names[] = {"poll", "discovery", "probe", "adhoc", "write", "verify", "invtype", "search"};
-  return k >= 0 && k < 8 ? names[k] : "?";
+  static const char *const names[] = {"poll", "discovery", "probe", "adhoc", "write", "verify",
+                                     "invtype", "search", "sbh_probe", "profile"};
+  return k >= 0 && k < 10 ? names[k] : "?";
 }
 
 /// Stock dev_type of a device whose table is fixed (or a fallback) and has no devinfo.
@@ -675,6 +677,54 @@ bool ModbusMaster::read_registers(uint8_t addr, uint8_t fn, uint16_t start, uint
   return true;
 }
 
+bool ModbusMaster::read_profile(uint8_t addr, uint8_t fn, uint16_t wire, uint16_t count, AdhocCallback cb) {
+  if (!cb || (addr != 1 && addr != 200) || (fn != FN_READ_INPUT && fn != FN_READ_HOLDING) ||
+      count == 0 || count > MAX_READ_REGS || uint32_t(wire) + count > 65536u ||
+      this->excl_ || this->transport_ == nullptr || !this->adhoc_.empty())
+    return false;
+  Txn t;
+  t.kind = Kind::PROFILE;
+  t.addr = addr;
+  t.fn = fn;
+  t.start = wire;
+  t.count = count;
+  t.cb = std::move(cb);
+  this->adhoc_.push_back(std::move(t));
+  return true;
+}
+
+SbhProbeSubmit ModbusMaster::submit_sbh_probe(int fn, int wire_start, int count, SbhProbeCallback cb) {
+  if (!cb || wire_start < 0 || wire_start > UINT16_MAX || count < 1 || count > 120 ||
+      static_cast<uint32_t>(wire_start) + count > 65536u ||
+      (fn != FN_READ_INPUT && (fn != FN_READ_HOLDING || wire_start < 19938 || wire_start + count > 19944)))
+    return SbhProbeSubmit::INVALID;
+  if (this->sbh_probe_cb_ || this->excl_ || this->transport_ == nullptr || this->adhoc_.size() >= ADHOC_QUEUE_MAX)
+    return SbhProbeSubmit::BUSY;
+  if (this->sbh_probe_finished_ && uint32_t(this->now_() - this->sbh_probe_end_ms_) < 2000)
+    return SbhProbeSubmit::COOLDOWN;
+
+  Txn t;
+  t.kind = Kind::SBH_PROBE;
+  t.addr = 200;
+  t.fn = static_cast<uint8_t>(fn);
+  t.start = static_cast<uint16_t>(wire_start);
+  t.count = static_cast<uint16_t>(count);
+  this->adhoc_.push_back(std::move(t));
+  this->sbh_probe_cb_ = std::move(cb);
+  return SbhProbeSubmit::QUEUED;
+}
+
+void ModbusMaster::finish_sbh_probe_(const Txn &t, SbhProbeStatus status, uint8_t exception) {
+  const uint8_t *frame = this->parser_.validated_frame();
+  const SbhProbeResult result{status, t.fn, t.start, t.count, exception, frame,
+                              frame != nullptr ? this->parser_.buffered() : 0};
+  SbhProbeCallback cb = std::move(this->sbh_probe_cb_);
+  this->sbh_probe_cb_ = nullptr;
+  this->sbh_probe_end_ms_ = this->now_();
+  this->sbh_probe_finished_ = true;
+  cb(result);
+}
+
 const Device *ModbusMaster::find_device_(uint8_t addr) const {
   for (const auto &d : this->devices_)
     if (d.cfg_.address == addr)
@@ -781,7 +831,12 @@ bool ModbusMaster::wants_fast_loop() const {
          (this->settle_active_ && !due(this->now_(), this->settle_until_));
 }
 
-void ModbusMaster::write_done_(uint32_t now) {
+void ModbusMaster::write_done_(const Txn &t, uint32_t now) {
+  if (t.start <= 13052 && static_cast<uint32_t>(t.start) + t.count > 13050) {
+    this->ems_written_ = true;
+    this->ems_addr_ = t.addr;
+    this->ems_write_ms_ = now;
+  }
   if (this->timing_.write_settle_ms != 0) {
     this->settle_until_ = now + this->timing_.write_settle_ms;
     this->settle_active_ = true;
@@ -914,11 +969,13 @@ bool ModbusMaster::pick_(Txn *out, uint32_t now) {
     return true;
   }
   if (this->excl_) {
-    // Exclusive: the owner's ad-hoc reads only, nothing cyclic.
-    if (this->adhoc_.empty())
+    // Keep an unrelated diagnostic queued until the exclusive owner releases the bus.
+    const auto candidate = std::find_if(this->adhoc_.begin(), this->adhoc_.end(),
+                                        [](const Txn &t) { return !t.background(); });
+    if (candidate == this->adhoc_.end())
       return false;
-    *out = std::move(this->adhoc_.front());
-    this->adhoc_.pop_front();
+    *out = std::move(*candidate);
+    this->adhoc_.erase(candidate);
     Device *dd = this->find_device_by_address(out->addr);
     out->dev = dd == nullptr ? -1 : static_cast<int>(dd - this->devices_.data());
     out->attempts = 0;
@@ -977,7 +1034,8 @@ bool ModbusMaster::pick_(Txn *out, uint32_t now) {
     if (fits(d, this->adhoc_.front().count)) {
       *out = std::move(this->adhoc_.front());
       this->adhoc_.pop_front();
-      Device *dd = this->find_device_by_address(out->addr);
+      // An exploratory result must not alter online state or loss statistics of the device.
+      Device *dd = out->background() ? nullptr : this->find_device_by_address(out->addr);
       out->dev = dd == nullptr ? -1 : static_cast<int>(dd - this->devices_.data());
       out->attempts = 0;
       return taken();
@@ -1064,6 +1122,7 @@ bool ModbusMaster::pick_(Txn *out, uint32_t now) {
 
 void ModbusMaster::send_(uint32_t now) {
   Txn &t = this->cur_;
+  const uint16_t wire_start = t.background() ? t.start : static_cast<uint16_t>(t.start - 1);
   if (t.fn == FN_WRITE_SINGLE) {
     this->frame_len_ =
         build_write_single_request(t.addr, static_cast<uint16_t>(t.start - 1), t.write_values[0], this->frame_);
@@ -1071,12 +1130,12 @@ void ModbusMaster::send_(uint32_t now) {
     this->frame_len_ = build_write_request(t.addr, static_cast<uint16_t>(t.start - 1), t.write_values.data(),
                                            t.count, this->frame_, sizeof(this->frame_));
   } else {
-    this->frame_len_ = build_read_request(t.addr, t.fn, static_cast<uint16_t>(t.start - 1), t.count, this->frame_);
+    this->frame_len_ = build_read_request(t.addr, t.fn, wire_start, t.count, this->frame_);
   }
   ExpectedReply e;
   e.addr = t.addr;
   e.fn = t.fn;
-  e.wire_start = static_cast<uint16_t>(t.start - 1);
+  e.wire_start = wire_start;
   e.count = t.count;
   e.value = t.fn == FN_WRITE_SINGLE ? t.write_values[0] : 0;
   this->parser_.begin(e);
@@ -1097,6 +1156,14 @@ void ModbusMaster::send_(uint32_t now) {
     case Kind::SEARCH:
       timeout = SEARCH_TIMEOUT_MS;
       break;
+    case Kind::PROFILE:
+    case Kind::SBH_PROBE:
+      // The target may take the BCU tunnel path. Keep the existing tunnel timeout, and
+      // allow at least the wire time plus the configured margin at the current baud.
+      timeout = std::max(std::max(timeout, this->timing_.tunnel_timeout_ms),
+                         (read_chars(t.count) * this->char_time_us_() + 999u) / 1000u +
+                             this->timing_.poll_timeout_margin_ms);
+      break;
     case Kind::POLL:
     case Kind::PROBE:
     case Kind::DISCOVERY:
@@ -1105,7 +1172,7 @@ void ModbusMaster::send_(uint32_t now) {
     default:
       break;
   }
-  if (!is_write && t.kind != Kind::SEARCH) {
+  if (!is_write && t.kind != Kind::SEARCH && !t.background()) {
     const Device *dv = t.dev >= 0 ? &this->devices_[t.dev] : nullptr;
     const RegisterTable *tab = dv == nullptr ? nullptr : (dv->table_ != nullptr ? dv->table_ : dv->cfg_.table);
     const Family fam = tab != nullptr ? tab->family : Family::INVERTER;
@@ -1189,6 +1256,10 @@ void ModbusMaster::tick() {
 bool ModbusMaster::acquire_exclusive(uint32_t max_ms) {
   if (this->excl_)
     return false;
+  if (this->have_next_ && this->next_.background()) {
+    this->adhoc_.push_front(std::move(this->next_));
+    this->have_next_ = false;
+  }
   this->excl_ = true;
   this->raw_ = false;
   this->excl_until_ = this->now_() + max_ms;
@@ -1350,8 +1421,8 @@ void ModbusMaster::attempt_failed_(uint32_t now, bool crc) {
   this->state_ = TxState::IDLE;
   this->last_bus_end_ = now;
   t.attempts++;
-  // Writes are sent once regardless of `retries` (stock sends every request once).
-  if (t.kind != Kind::WRITE && t.attempts <= this->timing_.retries) {
+  // Writes and the boot-limited diagnostic each make one attempt regardless of retries.
+  if (t.kind != Kind::WRITE && !t.background() && t.attempts <= this->timing_.retries) {
     this->retry_pending_ = true;
     return;
   }
@@ -1369,6 +1440,10 @@ void ModbusMaster::finish_ok_(uint32_t now) {
     this->count_ok_(*d, now);
 
   switch (t.kind) {
+    case Kind::SBH_PROBE:
+      this->finish_sbh_probe_(t, SbhProbeStatus::OK);
+      break;
+    case Kind::PROFILE:
     case Kind::ADHOC:
       if (d != nullptr && !d->online_ && d->state_ == Device::State::RUN)
         this->set_online_(*d, true, now);
@@ -1376,7 +1451,7 @@ void ModbusMaster::finish_ok_(uint32_t now) {
         t.cb(true, data, nregs);
       break;
     case Kind::WRITE:
-      this->write_done_(now);
+      this->write_done_(t, now);
       if (t.verify) {
         Txn v;
         v.kind = Kind::VERIFY;
@@ -1522,16 +1597,20 @@ void ModbusMaster::finish_exception_(uint32_t now, uint8_t code) {
              "%s addr %u fn %u start %u count %u: Modbus exception %u",
              kind_name(static_cast<int>(t.kind)), t.addr, t.fn, t.start, t.count, code);
   switch (t.kind) {
+    case Kind::SBH_PROBE:
+      this->finish_sbh_probe_(t, SbhProbeStatus::EXCEPTION, code);
+      break;
     case Kind::SEARCH:
       this->cur_search_ = false;
       this->search_failed_(now);
       break;
+    case Kind::PROFILE:
     case Kind::ADHOC:
       if (t.cb)
         t.cb(false, nullptr, 0);
       break;
     case Kind::WRITE:
-      this->write_done_(now);
+      this->write_done_(t, now);
       this->finish_write_(t, WriteStatus::EXCEPTION, code, nullptr, 0);
       break;
     case Kind::VERIFY:
@@ -1578,16 +1657,20 @@ void ModbusMaster::finish_fail_(uint32_t now, bool crc) {
   const uint32_t retry_ms =
       d != nullptr && d->stats_.consecutive_failures < this->timing_.offline_after ? 2000 : this->timing_.offline_probe_ms;
   switch (t.kind) {
+    case Kind::SBH_PROBE:
+      this->finish_sbh_probe_(t, crc ? SbhProbeStatus::CRC_ERROR : SbhProbeStatus::TIMEOUT);
+      break;
     case Kind::SEARCH:
       this->cur_search_ = false;
       this->search_failed_(now);
       break;
+    case Kind::PROFILE:
     case Kind::ADHOC:
       if (t.cb)
         t.cb(false, nullptr, 0);
       break;
     case Kind::WRITE:
-      this->write_done_(now);
+      this->write_done_(t, now);
       this->finish_write_(t, WriteStatus::TIMEOUT, 0, nullptr, 0);
       break;
     case Kind::VERIFY:

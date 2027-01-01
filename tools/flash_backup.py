@@ -116,12 +116,31 @@ def assemble(manifest: dict, region_data: dict, stock_app: bytes = None, otadata
     region_data: name -> bytes for every downloaded internal region. The running slot (this debug
     build) is replaced by stock_app (padded with 0xFF) or erased; with otadata_mode "stock",
     otadata is rewritten to boot the other OTA slot (the stock app stock-OTA left there)."""
+    # Local recovery policy: an incomplete capture is useful for diagnostics only.
+    regions = {r["name"]: r for r in manifest["regions"]}
+    if len(regions) != len(manifest["regions"]):
+        raise ValueError("duplicate backup region")
+    required = {"bootloader", "ptable", "otadata", "nvs", "running_app", "inactive_app", "oemdata", "extflash"}
+    if not required.issubset(regions) or manifest.get("partition_table_md5_ok") is not True:
+        raise ValueError("incomplete backup or invalid partition table")
+    for name, region in regions.items():
+        if name == "flash" and full_dump is None and not region.get("file"):
+            continue  # optional whole-chip capture
+        blob = region_data.get(name)
+        if (region.get("verified") is not True or blob is None or len(blob) != region["size"]
+                or sha256_hex(blob) != region.get("sha256")):
+            raise ValueError(f"{name}: missing or unverified backup data")
+    parts, valid = parse_partition_table(region_data["ptable"])
+    captured = {(r["label"], r["offset"], r["size"]) for r in regions.values() if not r["external"]}
+    if not valid or not parts or any((p[0], p[3], p[4]) not in captured for p in parts):
+        raise ValueError("invalid or incompletely captured partition table")
+    if full_dump is not None and full_dump != region_data.get("flash"):
+        raise ValueError("full dump differs from verified backup")
     size = manifest["flash_size"]
     img = bytearray(full_dump if full_dump is not None else b"\xff" * size)
     if len(img) != size:
         raise ValueError("full dump size != flash_size")
     notes = []
-    regions = {r["name"]: r for r in manifest["regions"]}
     for r in manifest["regions"]:
         if r["external"] or r["name"] in ("flash", "running_app") or r["name"].startswith("raw_"):
             continue
@@ -274,6 +293,8 @@ def load_saved(out_dir: str):
 
 def cmd_assemble(args):
     manifest, data = load_saved(args.out)
+    if args.from_full and "flash" not in data:
+        raise ValueError("requested full dump is missing")
     stock = None
     if args.stock_app:
         with open(args.stock_app, "rb") as f:

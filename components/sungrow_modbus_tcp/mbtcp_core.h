@@ -127,6 +127,8 @@ class Backend {
     UNKNOWN,     ///< unit not configured
     NOT_READY,   ///< configured, but the device's table is not known yet (discovery pending)
   };
+  // Read-only cache overlays. 0 = no overlap, 1 = complete, -1 = unavailable or partial.
+  virtual int alias_read(uint8_t, uint8_t, uint16_t, uint16_t, uint16_t *) { return 0; }
   virtual Resolve resolve_unit(uint8_t unit, UnitTarget *out) = 0;
   /// Stored signal, nullptr if never stored.
   virtual const Signal *get_signal(uint8_t device, uint16_t sigid) = 0;
@@ -136,6 +138,9 @@ class Backend {
                               const uint16_t * /*values*/, uint16_t /*count*/) {
     return 0x01;
   }
+  /// End of the last EMS write (13050..13052) on the bus, same clock as Signal::updated_ms.
+  /// false = none since boot.
+  virtual bool ems_write_ms(const UnitTarget & /*t*/, uint32_t * /*ms*/) { return false; }
 };
 
 /// Backend over a SignalStore with a static unit list (host tests, or a fixed YAML map).
@@ -170,6 +175,8 @@ struct Options {
   /// same address + fn instead (e.g. tcpslave_dev35 13036/13045/13017/13001/5214/13010 vs
   /// inv_proto5). false = sentinel, as stock.
   bool poll_fallback{false};
+  bool ha_read_fallback{false};  ///< Lab-only, exact missing Unit 1 HA reads.
+  uint32_t now_ms{0};  ///< Same wrapping millisecond clock as SignalStore.
 };
 
 /// Result of register assembly.
@@ -195,11 +202,17 @@ uint64_t sentinel_bits(uint8_t type, uint8_t nreg);
 /// fallback: optional poll table searched for rows whose tcpslave signal was never stored.
 AssembleStats assemble_registers(const RegisterTable &table, uint8_t fn, uint16_t start, uint16_t count,
                                  Backend &backend, uint8_t device, WordOrder wo, uint8_t *out,
-                                 const RegisterTable *fallback = nullptr);
+                                 const RegisterTable *fallback = nullptr, bool hybrid_p3 = false);
 
 /// What the transport must do with a request.
+/// Longest hold of a request that waits for the next poll. EVCC accepts its status set up to 2 s
+/// after it started reading, and the live FC03 read of the same set still has to follow.
+static constexpr uint32_t FRESH_WAIT_MS = 1300;
+
 struct Decision {
-  enum Kind : uint8_t { REPLY, DROP, PASSTHROUGH, WRITE } kind{DROP};
+  /// WAIT: the stored values are too old for this request. Ask again shortly, and answer
+  /// exception 4 once FRESH_WAIT_MS have passed (the transport keeps the frame).
+  enum Kind : uint8_t { REPLY, DROP, PASSTHROUGH, WRITE, WAIT } kind{DROP};
   uint8_t exception{EX_NONE};  ///< REPLY: exception code sent (EX_NONE = normal reply)
   // PASSTHROUGH: live read the transport performs, then build_passthrough_reply().
   // WRITE: write the transport performs (values[0..count)), then build_write_reply().

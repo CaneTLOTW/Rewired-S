@@ -350,10 +350,8 @@ void SungrowExtFlash::log_identity_(int level) const {
   EXTFLASH_LOG(level, "  0x0023/24 ssl/old ssl:  %u/%u", id.ssl_flag, id.old_ssl_flag);
   EXTFLASH_LOG(level, "  0x1071/72 broker:       %s:%u (%s)", id.broker_host.c_str(), id.broker_port,
                src(sig::BROKER_HOST));
-  EXTFLASH_LOG(level, "  0x1013 mqtt key:        %s (%s)", format_hex(id.mqtt_key.data(), 16).c_str(),
-               src(sig::MQTT_KEY));
+  EXTFLASH_LOG(level, "  0x1013 mqtt key source: %s", src(sig::MQTT_KEY));
   EXTFLASH_LOG(level, "  0x1957/58 old broker:   %s:%u", id.old_broker_host.c_str(), id.old_broker_port);
-  EXTFLASH_LOG(level, "  0x1959 old mqtt key:    %s", format_hex(id.old_mqtt_key.data(), 16).c_str());
   EXTFLASH_LOG(level, "  0x107a timezoneId:      %u", id.timezone_id);
   EXTFLASH_LOG(level, "  0x1015 rundata period:  %u", id.rundata_period);
   EXTFLASH_LOG(level, "  0x1017-19 silence:      en %u, %u..%u", id.silence_enable, id.silence_start,

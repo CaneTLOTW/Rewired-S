@@ -65,6 +65,7 @@ CONF_IDLE_TIMEOUT = "idle_timeout"
 CONF_STATS_INTERVAL = "stats_interval"
 CONF_WORD_ORDER = "word_order"
 CONF_UNKNOWN_UNIT = "unknown_unit"
+CONF_HA_READ_FALLBACK = "ha_read_fallback"
 CONF_PASSTHROUGH = "passthrough"
 CONF_POLL_FALLBACK = "poll_fallback"
 CONF_ALLOWED_IPS = "allowed_ips"
@@ -150,6 +151,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_STATS_INTERVAL, default="30s"): cv.positive_not_null_time_period,
             cv.Optional(CONF_WORD_ORDER, default="low_word_first"): cv.enum(WORD_ORDERS, lower=True),
             cv.Optional(CONF_UNKNOWN_UNIT, default="exception"): cv.one_of("exception", "ignore", lower=True),
+            cv.Optional(CONF_HA_READ_FALLBACK, default=False): cv.boolean,
             cv.Optional(CONF_PASSTHROUGH, default=True): cv.boolean,
             cv.Optional(CONF_POLL_FALLBACK, default=False): cv.boolean,
             cv.Optional(CONF_ALLOWED_IPS, default=[]): cv.ensure_list(_ip_rule),
@@ -202,6 +204,7 @@ async def to_code(config):
     cg.add(var.set_stats_interval(int(config[CONF_STATS_INTERVAL].total_milliseconds)))
     cg.add(var.set_word_order(config[CONF_WORD_ORDER]))
     cg.add(var.set_unknown_unit_exception(config[CONF_UNKNOWN_UNIT] == "exception"))
+    cg.add(var.set_ha_read_fallback(config[CONF_HA_READ_FALLBACK]))
     cg.add(var.set_passthrough(config[CONF_PASSTHROUGH]))
     cg.add(var.set_poll_fallback(config[CONF_POLL_FALLBACK]))
     for rule in config[CONF_ALLOWED_IPS]:

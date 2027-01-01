@@ -30,8 +30,9 @@ struct Fixture {
   dm::SignalStore store;
   StaticBackend be{&store};
   Options opt;
-  Fixture(const dm::RegisterTable *t = &T121(), uint8_t rtu = 1) {
+  Fixture(const dm::RegisterTable *t = &T121(), uint8_t rtu = 1, const dm::RegisterTable *poll = nullptr) {
     UnitTarget tgt;
+    tgt.poll_table = poll;
     tgt.device = 0;
     tgt.table = t;
     tgt.rtu_address = rtu;
@@ -347,6 +348,33 @@ TEST(fn3_without_passthrough) {
   CHECK_EQ(fx.run(req(1, 1, 3, 13049, 2), &r).exception, EX_ILLEGAL_ADDRESS);
   Fixture nort(&T121(), 0);  // no RS485 address: no live read either
   CHECK_EQ(nort.run(req(1, 1, 3, 13049, 2), &r).exception, EX_ILLEGAL_ADDRESS);
+}
+
+TEST(lan_blocks_and_singles_read_live) {
+  Fixture fx;
+  fx.opt.passthrough = false;
+  fx.opt.ha_read_fallback = true;
+  std::vector<uint8_t> r;
+  // Modbus Manager, EVCC (EMS mode, command and power in one block), singles and the longest block.
+  const uint16_t good[][3] = {{3, 13001, 2}, {3, 13010, 2}, {3, 13016, 3}, {3, 13049, 6}, {3, 13049, 3}, {3, 13057, 2},
+                              {3, 13073, 2}, {3, 13086, 4}, {3, 30229, 2}, {3, 33046, 2}, {3, 33148, 2}, {3, 33499, 3},
+                              {3, 13079, 1}, {3, 31210, 1}, {3, 31212, 1}, {3, 32997, 1}, {3, 13049, 1}, {3, 13056, 64},
+                              {4, 5740, 6}, {4, 6226, 12}, {4, 6595, 1}, {4, 6257, 2}};
+  for (const auto &q : good) {
+    const Decision d = fx.run(req(1, 1, static_cast<uint8_t>(q[0]), q[1], q[2]), &r);
+    CHECK(d.kind == Decision::PASSTHROUGH);
+    CHECK_EQ(d.fn, q[0]);
+    CHECK_EQ(d.start, q[1] + 1);
+    CHECK_EQ(d.count, q[2]);
+  }
+  // Too long, across the edge of an area, outside of all, or of another function.
+  const uint16_t bad[][3] = {{3, 12999, 65}, {3, 13118, 3}, {3, 12998, 2}, {3, 30230, 2}, {3, 33060, 2}, {3, 40000, 1},
+                             {3, 33147, 2}, {4, 33148, 1}, {4, 5745, 2}, {4, 5739, 1}, {3, 65535, 2}, {3, 32310, 1}};
+  for (const auto &q : bad)
+    CHECK(fx.run(req(1, 1, static_cast<uint8_t>(q[0]), q[1], q[2]), &r).kind != Decision::PASSTHROUGH);
+  CHECK(fx.run(req(1, 2, 3, 13049, 1), &r).kind != Decision::PASSTHROUGH);  // battery unit
+  fx.opt.ha_read_fallback = false;
+  CHECK_EQ(fx.run(req(1, 1, 3, 13049, 3), &r).exception, EX_ILLEGAL_ADDRESS);
 }
 
 TEST(passthrough_reply) {
@@ -718,6 +746,177 @@ TEST(write_gate_codes_and_other_fcs) {
   nb.add_unit(1, t0);
   std::vector<uint8_t> ok = {0, 9, 0, 0, 0, 6, 1, 0x06, 0x32, 0xF9, 0x00, 0x02};
   CHECK_EQ(run_gate(nb, ok, &r).exception, EX_GATEWAY_PATH);
+}
+
+TEST(p3_daily_energy_counters_project_to_legacy_tcp_registers) {
+  const auto *source = dm::find_table("inv_proto3");
+  const auto *target = dm::tcpslave_table_for_dev_type(35);
+  CHECK(source != nullptr);
+  CHECK(target != nullptr);
+  if (source == nullptr || target == nullptr)
+    return;
+
+  Fixture fx(target, 1, source);
+  // Synthetic protocol-3 raw values in 0.1 kWh units: import, export, direct use.
+  const uint16_t source_addr[] = {5613, 5609, 5617};
+  const uint16_t tcp_addr[] = {13036, 13045, 13017};
+  const uint64_t raw[] = {321, 654, 987};
+  for (size_t i = 0; i < 3; i++) {
+    const auto *src = row_at(*source, 4, source_addr[i]);
+    const auto *dst = row_at(*target, 4, tcp_addr[i]);
+    CHECK(src != nullptr);
+    CHECK(dst != nullptr);
+    if (src == nullptr || dst == nullptr)
+      continue;
+    CHECK_EQ(src->type, dm::TYPE_U32);
+    CHECK_EQ(src->nreg, 2);
+    CHECK_NEAR(src->scale, 0.1, 0.000001);
+    CHECK(dst->sigid != src->sigid);
+    CHECK_EQ(dst->type, dm::TYPE_U16);
+    CHECK_EQ(dst->nreg, 1);
+    // Untyped legacy destinations have no scale metadata. The wire unit is verified below.
+    CHECK(dst->scale == 0 || std::abs(dst->scale - 0.1) < 0.000001);
+    fx.store.set_scalar(0, src->sigid, src->type, src->scale, raw[i], 4);
+
+    std::vector<uint8_t> reply;
+    Decision d = fx.run(req(static_cast<uint16_t>(i + 1), 1, 4,
+                            static_cast<uint16_t>(tcp_addr[i] - 1), 1), &reply);
+    CHECK(d.kind == Decision::REPLY);
+    CHECK_EQ(d.exception, 0);
+    CHECK_EQ(reg(reply, 0), raw[i]);
+  }
+}
+
+TEST(p5_daily_energy_keeps_original_tcp_sources) {
+  const auto *target = dm::tcpslave_table_for_dev_type(35);
+  const auto *poll = dm::inverter_table_for_protocol(5);
+  CHECK(target && poll);
+  if (!target || !poll)
+    return;
+  Fixture fx(target, 1, poll);
+  for (const uint16_t address : {13036, 13045, 13017}) {
+    const auto *dst = row_at(*target, 4, address);
+    CHECK(dst != nullptr);
+    if (!dst)
+      continue;
+    fx.store.set_scalar(0, dst->sigid, dst->type, dst->scale, 456, 2);
+    std::vector<uint8_t> reply;
+    Decision d = fx.run(req(1, 1, 4, address - 1, 1), &reply);
+    CHECK(d.kind == Decision::REPLY);
+    CHECK_EQ(d.exception, 0);
+    CHECK_EQ(reg(reply, 0), 456);
+  }
+}
+
+// SH20T: the state/flow pair EVCC confirms an EMS mode with must be newer than the mode write.
+struct EmsBackend : StaticBackend {
+  using StaticBackend::StaticBackend;
+  bool written{false};
+  uint32_t at{0};
+  bool ems_write_ms(const UnitTarget &t, uint32_t *ms) override {
+    CHECK_EQ(t.rtu_address, 1);
+    *ms = at;
+    return written;
+  }
+};
+
+TEST(sh20t_ems_confirmation_needs_fresh_values) {
+  dm::SignalStore store;
+  static uint32_t clock;
+  store.set_clock([]() { return clock; });
+  EmsBackend be(&store);
+  UnitTarget tgt;
+  tgt.table = dm::tcpslave_table_for_dev_type(35);
+  tgt.poll_table = dm::inverter_table_for_protocol(3);
+  tgt.rtu_address = 1;
+  be.add_unit(1, tgt);
+  Options opt;
+  opt.passthrough = false;
+  opt.ha_read_fallback = true;
+  auto ask = [&](uint32_t now, uint16_t wire, uint16_t count, std::vector<uint8_t> *r) {
+    auto b = req(1, 1, 4, wire, count);
+    FrameAssembler fa;
+    fa.feed(b.data(), b.size());
+    Frame f;
+    CHECK(fa.peek(&f) == FrameAssembler::Status::FRAME);
+    uint8_t out[MAX_ADU_LEN];
+    size_t n = 0;
+    opt.now_ms = now;
+    Decision d = handle_frame(f, be, opt, out, &n);
+    r->assign(out, out + n);
+    return d;
+  };
+  auto put = [&](uint32_t at, uint16_t id, uint64_t v, uint8_t type = dm::TYPE_U16, uint8_t len = 2) {
+    clock = at;
+    store.set_scalar(0, id, type, 0.0f, v, len);
+  };
+  std::vector<uint8_t> r;
+  // Never polled.
+  CHECK_EQ(ask(1000, 12999, 2, &r).exception, EX_DEVICE_FAILURE);
+  // Also across the wrap of the millisecond clock.
+  for (uint32_t t0 : {100000u, 0xFFFFFFFFu - 1000u}) {
+    be.written = false;
+    put(t0, 0x2086, 0x4000);
+    put(t0 + 500, 0x2556, 0x0009);
+    Decision d = ask(t0 + 2000, 12999, 2, &r);
+    CHECK(d.kind == Decision::REPLY);
+    CHECK_EQ(d.exception, 0);
+    CHECK_EQ(reg(r, 0), 0x4000);
+    CHECK_EQ(reg(r, 1), 0x0009);
+    CHECK(ask(t0 + 2001, 12999, 2, &r).kind == Decision::WAIT);  // state too old
+    CHECK(r.empty());
+    put(t0 + 2100, 0x2086, 0x4000);
+    CHECK(ask(t0 + 2501, 12999, 2, &r).kind == Decision::WAIT);  // flow too old
+    // Both young, but one or both from before the write.
+    put(t0 + 2600, 0x2556, 0x0009);
+    be.written = true;
+    be.at = t0 + 2300;
+    CHECK(ask(t0 + 2700, 12999, 2, &r).kind == Decision::WAIT);
+    put(t0 + 2300, 0x2086, 0x4000);  // same millisecond: order unknown
+    CHECK(ask(t0 + 2700, 12999, 2, &r).kind == Decision::WAIT);
+    put(t0 + 2800, 0x2086, 0x4000);
+    CHECK_EQ(ask(t0 + 2900, 12999, 2, &r).exception, 0);
+    // Single reads (Home Assistant) do not wait, but stop after 15 s without a poll.
+    be.at = t0 + 2850;
+    CHECK_EQ(ask(t0 + 17800, 12999, 1, &r).exception, 0);
+    d = ask(t0 + 17801, 12999, 1, &r);
+    CHECK(d.kind == Decision::REPLY);
+    CHECK_EQ(d.exception, EX_DEVICE_FAILURE);
+  }
+}
+
+TEST(sh20t_pv_block_age) {
+  dm::SignalStore store;
+  static uint32_t clock;
+  store.set_clock([]() { return clock; });
+  EmsBackend be(&store);
+  UnitTarget tgt;
+  tgt.table = dm::tcpslave_table_for_dev_type(35);
+  tgt.poll_table = dm::inverter_table_for_protocol(3);
+  tgt.rtu_address = 1;
+  be.add_unit(1, tgt);
+  Options opt;
+  uint8_t out[MAX_ADU_LEN];
+  auto ex = [&](uint32_t now, uint16_t wire, uint16_t count) {
+    auto b = req(1, 1, 4, wire, count);
+    FrameAssembler fa;
+    fa.feed(b.data(), b.size());
+    Frame f;
+    CHECK(fa.peek(&f) == FrameAssembler::Status::FRAME);
+    size_t n = 0;
+    opt.now_ms = now;
+    return handle_frame(f, be, opt, out, &n).exception;
+  };
+  clock = 10000;
+  store.set_scalar(0, 0x2512, dm::TYPE_S16, 0.1f, 10, 2);     // current: polled every 5 s
+  clock = 20000;
+  store.set_scalar(0, 0x252C, dm::TYPE_S32, 0.0f, 400, 4);    // battery power
+  store.set_scalar(0, 0x2501, dm::TYPE_S32, 0.001f, 0, 4);    // export
+  store.set_scalar(0, 0x2086, dm::TYPE_U16, 0.0f, 0, 2);
+  store.set_scalar(0, 0x2556, dm::TYPE_U16, 0.0f, 0x0C, 2);
+  CHECK_EQ(ex(23000, 13000, 47), 0);
+  CHECK_EQ(ex(23001, 13000, 47), EX_DEVICE_FAILURE);
+  CHECK_EQ(ex(23001, 13009, 2), 0);  // other readers keep 15 s
 }
 
 int main() { return th::run_all(); }

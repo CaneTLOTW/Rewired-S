@@ -53,7 +53,7 @@ const char *poll_tier_name(PollTier t) {
   {T, 4, 5520, 5579, PollTier::STATIC},                                                             \
   /* certification version + component version strings */                                         \
   {T, 4, 5800, 5967, PollTier::STATIC},                                                             \
-  /* AFCI self-test, fans, status words, 6051.. block (6099 power flow stays LIVE) */              \
+  /* AFCI self-test, fans, status words, 6051.. block (6099 power flow: LIVE, protocol 3 FAST) */              \
   {T, 4, 5968, 6098, PollTier::SLOW},                                                               \
   {T, 4, 6200, 6203, PollTier::SLOW},                                                               \
   {T, 4, 6303, 6501, PollTier::SLOW},                                                               \
@@ -71,9 +71,15 @@ const char *poll_tier_name(PollTier t) {
   {T, 3, 31225, 31225, PollTier::SLOW},                                                             \
   {T, 3, 31452, 31461, PollTier::SLOW}
 
+// The five U32 BMS fault/alarm masks must refresh before the site gateway's 90 s age limit.
+static constexpr uint16_t BMS_MASK_FIRST = 10811;
+static constexpr uint16_t BMS_MASK_LAST = 10820;
+
 static constexpr TierRange kTierRanges[] = {
     PRIVATE_MAP_RANGES(TableId::INV_PROTO2),
     PRIVATE_MAP_RANGES(TableId::INV_PROTO3),
+    // EVCC confirms an EMS hold from state and power flow together, 6 s after the write.
+    {TableId::INV_PROTO3, 4, 6099, 6099, PollTier::FAST},
     // Public map, protocol 1/4 (SG string inverters).
     {TableId::INV_PROTO1_4, 4, 5003, 5038, PollTier::FAST},  // yields, MPPT 1..3, DC/AC power, phases, Hz, state
     {TableId::INV_PROTO1_4, 4, 5083, 5092, PollTier::FAST},  // meter power (total + phases), load power
@@ -97,7 +103,9 @@ static constexpr TierRange kTierRanges[] = {
     {TableId::BATTERY, 4, 10750, 10751, PollTier::STATIC},   // inverter address / model class
     {TableId::BATTERY, 4, 10781, 10788, PollTier::STATIC},   // module cell types
     {TableId::BATTERY, 4, 10789, 10790, PollTier::SLOW},     // DC contactor, faulted modules
-    {TableId::BATTERY, 4, 10791, 10893, PollTier::STATIC},   // module dates, pack serials
+    {TableId::BATTERY, 4, 10791, BMS_MASK_FIRST - 1, PollTier::STATIC},  // module dates
+    {TableId::BATTERY, 4, BMS_MASK_FIRST, BMS_MASK_LAST, PollTier::SLOW},  // BMS fault/alarm masks
+    {TableId::BATTERY, 4, BMS_MASK_LAST + 1, 10893, PollTier::STATIC},   // pack serials
     {TableId::BATTERY, 4, 19939, 19940, PollTier::STATIC},   // discharge cut-off SOC (BCU-tunnelled read)
 };
 #undef PRIVATE_MAP_RANGES
@@ -152,7 +160,10 @@ std::vector<PlannedRead> build_poll_plan(const RegisterTable &t, const PollPlanO
   for (const Item &it : items) {
     const RegisterRow &r = t.rows[it.row];
     const uint32_t r_end = static_cast<uint32_t>(r.regaddr) + r.nreg;
-    const bool join = have && !closed && it.tier == cur.tier && r.fn == cur.req.fn &&
+    // Keep the surrounding STATIC reads from rejoining across the SLOW BMS mask read.
+    const bool bridges_bms_masks = t.id == static_cast<uint8_t>(TableId::BATTERY) &&
+                                  r.fn == 4 && cur_end <= BMS_MASK_FIRST && r.regaddr > BMS_MASK_LAST;
+    const bool join = have && !closed && !bridges_bms_masks && it.tier == cur.tier && r.fn == cur.req.fn &&
                       r_end - cur.req.start <= opts.max_span &&
                       (r.regaddr <= cur_end || r.regaddr - cur_end <= opts.max_gap);
     if (join) {
